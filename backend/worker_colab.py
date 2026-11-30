@@ -665,6 +665,7 @@ def dispatch_episode_to_colab(
     srt_path: Path,
     gpu_tier: str = "L4",
     task_mode: str = "upscale_4k_30fps",
+    upscale_model: str = "general",
     burn_subtitles: bool = True,
     hdr_hlg: bool = True,
     vo_sync_mode: str = "pad",
@@ -760,8 +761,10 @@ if ff:
             except OSError:
                 pass
 
-    if task_mode not in ("upscale_4k_30fps", "upscale_4k_60fps", "ai_60fps_1080p"):
+    valid_colab_modes = ("upscale_4k_30fps", "upscale_4k_to_1080p_30fps", "upscale_4k_60fps", "ai_60fps_1080p")
+    if task_mode not in valid_colab_modes:
         raise ValueError(f"不支持的 Colab 任务模式：{task_mode}")
+    eff_upscale_model = "anime" if str(upscale_model or "").strip().lower() == "anime" else "general"
 
     if not timeline_items:
         raise RuntimeError("当前没有已定稿的分镜视频，无法派发至 Colab 云端增强。")
@@ -792,11 +795,12 @@ if ff:
 
     mode_label_map = {
         "upscale_4k_30fps": "AI_4K30",
+        "upscale_4k_to_1080p_30fps": "AI_4Kto1080p",
         "upscale_4k_60fps": "AI_4K60",
         "ai_60fps_1080p": "AI_1080p60",
     }
-    mode_label = mode_label_map[task_mode] + ("_HLG" if hdr_hlg else "")
-    target_fps = 30 if task_mode == "upscale_4k_30fps" else 60
+    mode_label = mode_label_map[task_mode] + ("_Anime" if eff_upscale_model == "anime" and task_mode != "ai_60fps_1080p" else "") + ("_HLG" if hdr_hlg else "")
+    target_fps = 30 if task_mode in ("upscale_4k_30fps", "upscale_4k_to_1080p_30fps") else 60
     may_have_session = False
     logs: list[str] = []
     try:
@@ -862,6 +866,7 @@ if ff:
             "    Path('/content/input_master.mp4'),\n"
             "    Path('/content/output_master.mp4'),\n"
             f"    mode={task_mode!r},\n"
+            f"    upscale_model={eff_upscale_model!r},\n"
             f"    target_w={target_w},\n"
             f"    target_h={target_h},\n"
             f"    target_fps={target_fps},\n"
@@ -873,9 +878,11 @@ if ff:
             rtf.write(runner_code)
             runner_path = Path(rtf.name)
         try:
+            upscaler_cn = "realesr-animevideov3 动画极速" if eff_upscale_model == "anime" else "realesr-general-x4v3 通用写实"
             step_desc_map = {
-                "upscale_4k_30fps": "Real-ESRGAN v3 4K 超分（保留原帧率电影感）",
-                "upscale_4k_60fps": "Real-ESRGAN v3 4K 超分 + RIFE v4.26 60fps 补帧",
+                "upscale_4k_30fps": f"{upscaler_cn} 4K 超分（保留原帧率电影感）",
+                "upscale_4k_to_1080p_30fps": f"{upscaler_cn} 4K 超采样直出 1080p（省 80% 流量高锐度）",
+                "upscale_4k_60fps": f"{upscaler_cn} 4K 超分 + RIFE v4.26 60fps 补帧",
                 "ai_60fps_1080p": "RIFE v4.26 60fps 补帧",
             }
             hdr_note = " + 10-bit HLG HDR 封装" if hdr_hlg else ""
@@ -915,6 +922,7 @@ if ff:
 
         return {
             "mode": task_mode,
+            "upscale_model": eff_upscale_model,
             "hdr_hlg": bool(hdr_hlg),
             "gpu_tier": actual_tier,
             "vo_sync_mode": vo_sync_mode,

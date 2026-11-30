@@ -1,6 +1,6 @@
 # 反重力视频工坊（Antigravity Video Studio）
 
-[![Version](https://img.shields.io/badge/Version-v1.0.1-10b981.svg)](https://github.com/a78c7/antigravity-video-studio/releases)
+[![Version](https://img.shields.io/badge/Version-v1.0.2-10b981.svg)](https://github.com/a78c7/antigravity-video-studio/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-2563eb.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](pyproject.toml)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-64748b.svg)](#快速上手-b纯命令行手动启动macos--linux--windows)
@@ -72,6 +72,16 @@ flowchart LR
 ```
 
 ---
+
+## v1.0.2 核心升级
+
+- **手动 Google Flow 发车包防翻车加固**：逐镜提示词首行自动置顶显式参数速查头 `[Model | Mode | Aspect Ratio | Duration | Resolution]`，自动校验 **Flow 时长红线**（单首帧 3–15s / `Frames to Video` 上限 10s / Veo 3.1 Lite 上限 8s）并支持 `open_folder` 一键弹开本地目录。
+- **声音后期与防幻觉质检双重硬门禁**：
+  - 三轨混音 BGM 侧链闪避释放收紧至 `140ms`（人声落句回弹更干脆），可选开启 **`-14 LUFS`** 平台标准响度统一；
+  - 新增 **逐句 VO 响度硬体检（`/qc-dialogue-rms`）**：任意句 `< -35 dB` 或空音轨立即触发静音熔断告警，彻底消灭「有字幕没声音」；
+  - 新增 **剥离画面盲听 ASR 审片（`/qc-blind-asr`）**：先 `ffmpeg -vn` 剥离画面与硬字幕再纯音轨比对剧本（低于 90% 触发 P0 拦截），彻底阻断多模态模型看字幕脑补声音的幻觉。
+- **Colab AI 超分新增动画专用模型 & 4K 超采样 1080p 省流模式**：支持在写实通用（`realesr-general-x4v3`）与 **2D/3D 动画专用（`realesr-animevideov3`）** 间切换，并新增 `upscale_4k_to_1080p_30fps`（云端 4K 超分后直接抗锯齿压回 1080p，细节锐度接近 4K、回传流量省约 80%）。
+- **多图画廊流畅加速**：`/api/media` 原生支持 `?w=<宽度>` 内存 LRU 缩略图缓存与 `ETag` / `304 Not Modified`，大图多镜看板滚动丝滑零卡顿；同步升级内置 `skills/agvs-director` 导演 SOP（含 1:1 手部局部核查、额度保护与三验终审规范）。
 
 ## v1.0.1 核心亮点
 

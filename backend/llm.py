@@ -10,6 +10,7 @@ import json
 import re
 import ssl
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -912,3 +913,55 @@ def generate_multi_platform_copy_with_ai(
 }}"""
     raw, used = generate_text(sys_prompt, user_prompt, provider=provider, expect_json=True, temperature=0.72)
     return extract_json(raw), used
+
+
+def transcribe_audio_wav(wav_path: Path, model: str | None = None) -> tuple[str, str]:
+    """
+    剥离画面后的纯音频盲听 ASR 转录（仅发送 WAV 音频字节，绝不附带任何视频帧或字幕文本，
+    彻底阻断多模态模型「看字幕脑补声音」的幻觉）。
+    返回 `(transcript_text, used_model)`。
+    """
+    wav_path = Path(wav_path)
+    if not wav_path.exists() or not wav_path.is_file():
+        raise FileNotFoundError(f"盲听音频文件不存在：{wav_path}")
+    cfg = load_config()
+    if is_cloud_collab(cfg):
+        raise ValueError("协作模式已禁用本地模型盲听接口。")
+    if not cfg.get("GEMINI_API_KEY", "").strip():
+        raise ValueError("尚未配置 Gemini API Key，无法自动执行云端盲听 ASR（也可先用本地 Whisper 转录后通过 transcript_text 参数比对）。")
+    if genai is None or types is None:
+        raise RuntimeError("当前运行环境未安装 google-genai 依赖。")
+
+    wav_bytes = wav_path.read_bytes()
+    if len(wav_bytes) > 19 * 1024 * 1024:
+        raise ValueError("待盲听音频超过 19MB，请先压缩或分段后再执行盲听校验。")
+
+    target_model = (model or cfg.get("GEMINI_MODEL") or "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    prompt = (
+        "请严格逐字听写这段音频中实际听到的所有人声对白与旁白（保持原语言）。"
+        "禁止根据上下文脑补未说出的词句，禁止添加解释、时间戳或标点说明；"
+        "直接输出听到的原文。如果音频中完全没有任何人声对白，请只输出空字符串。"
+    )
+    has_proxy = bool((cfg.get("GOOGLE_PROXY_URL") or "").strip())
+    last_err: Exception | None = None
+    for attempt in range(3):
+        client, hc = _make_gemini_client(cfg, use_socks=(has_proxy and attempt >= 1))
+        try:
+            resp = client.models.generate_content(
+                model=target_model,
+                contents=[
+                    types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+                    prompt,
+                ],
+                config=types.GenerateContentConfig(temperature=0.0),
+            )
+            return _extract_gemini_text(resp), f"gemini:{target_model}"
+        except Exception as exc:
+            last_err = exc
+            if _is_transient_ssl_or_proxy_err(exc) and attempt < 2:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            raise
+        finally:
+            hc.close()
+    raise RuntimeError(f"盲听 ASR 调用失败：{last_err}")

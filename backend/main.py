@@ -9,18 +9,29 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import io
 import os
 import shutil
+import threading
 import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+
+try:
+    from PIL import Image, ImageOps
+
+    _HAS_PIL = True
+except Exception:
+    _HAS_PIL = False
 
 from . import config as app_config
 from .auth import (
@@ -45,9 +56,54 @@ from .jobs import recover_stale_jobs_on_startup
 from .routers import analytics, collab, delivery, studio, topics
 from .worker_colab import resolve_colab_cli
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 _HEALTH_CACHE_TTL_SEC = 30.0
 _health_env_cache: dict[str, Any] = {"ts": 0.0, "data_dir": "", "values": None}
+
+_THUMB_IMAGE_EXTS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+
+
+class _MediaThumbCache:
+    """线程安全的静态图片缩略图内存 LRU 缓存（配合 ETag，加速故事板与远程审片看图）"""
+
+    def __init__(self, max_items: int = 240) -> None:
+        self._lock = threading.Lock()
+        self._data: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
+        self._max_items = max_items
+
+    def get_or_build(self, path: Path, mtime_ns: int, max_width: int) -> bytes | None:
+        if not _HAS_PIL:
+            return None
+        key = (str(path), mtime_ns, max_width)
+        with self._lock:
+            hit = self._data.get(key)
+            if hit is not None:
+                self._data.move_to_end(key)
+                return hit
+        try:
+            with Image.open(path) as raw_im:
+                im = ImageOps.exif_transpose(raw_im)
+                if im.mode != "RGB":
+                    im = im.convert("RGB")
+                w, h = im.size
+                if w > max_width:
+                    nh = max(1, int(round(h * max_width / w)))
+                    im = im.resize((max_width, nh), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                quality = 80 if max_width <= 640 else 86
+                im.save(buf, format="JPEG", quality=quality, optimize=True, progressive=True)
+                data = buf.getvalue()
+        except Exception:
+            return None
+        with self._lock:
+            self._data[key] = data
+            self._data.move_to_end(key)
+            while len(self._data) > self._max_items:
+                self._data.popitem(last=False)
+        return data
+
+
+_MEDIA_THUMB_CACHE = _MediaThumbCache(max_items=240)
 
 try:
     from .watcher import downloads_inbox
@@ -84,6 +140,8 @@ _CLOUD_BLOCKED_SEGMENTS: tuple[str, ...] = (
     "/extract-last-frame",
     "/qc-frames-sheet",
     "/qc-inspect-videos",
+    "/qc-dialogue-rms",
+    "/qc-blind-asr",
 )
 
 # 自托管协作模式下免登录可访问的公开 API 白名单
@@ -354,10 +412,12 @@ def health() -> dict[str, Any]:
 
 @app.get("/api/media")
 def serve_local_media(
+    request: Request,
     path: str = Query(..., description="受控媒体路径（支持相对 DATA_DIR 路径或受控目录内绝对路径）"),
     download: bool = Query(False, description="是否作为附件触发下载"),
-) -> FileResponse:
-    """安全流式返回图片/视频/音频/证明文档（支持视频 Range 拖动与严格防路径穿越）"""
+    w: int | None = Query(None, ge=64, le=1920, description="可选图片缩略图最大宽度（内存 LRU 缓存 + ETag）"),
+) -> Response:
+    """安全流式返回图片/视频/音频/证明文档（支持视频 Range 拖动、图片缩略图 LRU 缓存与 ETag 防重传）"""
     raw = (path or "").strip()
     if not raw:
         raise HTTPException(status_code=400, detail="媒体路径不能为空")
@@ -390,6 +450,18 @@ def serve_local_media(
 
     if download:
         return FileResponse(str(p), filename=p.name)
+
+    if w is not None and p.suffix.lower() in _THUMB_IMAGE_EXTS:
+        st = p.stat()
+        etag_raw = f"{p}:{st.st_mtime_ns}:{st.st_size}:w{w}".encode("utf-8")
+        etag = f'"thumb-{hashlib.sha1(etag_raw).hexdigest()[:16]}"'
+        cache_headers = {"ETag": etag, "Cache-Control": "public, max-age=3600"}
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers=cache_headers)
+        thumb_bytes = _MEDIA_THUMB_CACHE.get_or_build(p, st.st_mtime_ns, int(w))
+        if thumb_bytes is not None:
+            return Response(content=thumb_bytes, media_type="image/jpeg", headers=cache_headers)
+
     return FileResponse(str(p))
 
 

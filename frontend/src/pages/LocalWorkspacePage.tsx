@@ -261,11 +261,15 @@ export const LocalWorkspacePage: React.FC<Props> = ({
   const bgmRef = useRef<HTMLAudioElement | null>(null);
   const [probeColab, setProbeColab] = useState<ProbeColab | null>(null);
   const [colabGpuTier, setColabGpuTier] = useState<string>(settings?.colab_default_gpu || 'L4');
-  const [colabTaskMode, setColabTaskMode] = useState<'upscale_4k_30fps' | 'upscale_4k_60fps' | 'ai_60fps_1080p'>('upscale_4k_30fps');
+  const [colabTaskMode, setColabTaskMode] = useState<
+    'upscale_4k_30fps' | 'upscale_4k_to_1080p_30fps' | 'upscale_4k_60fps' | 'ai_60fps_1080p'
+  >('upscale_4k_30fps');
+  const [colabUpscaleModel, setColabUpscaleModel] = useState<'general' | 'anime'>('general');
   const [colabHdrHlg, setColabHdrHlg] = useState(true);
   const [colabBurnSubtitles, setColabBurnSubtitles] = useState(true);
   const [localHdrHlg, setLocalHdrHlg] = useState(true);
   const [localBurnSubtitles, setLocalBurnSubtitles] = useState(true);
+  const [localNormalizeLufs, setLocalNormalizeLufs] = useState(false);
   const [localVoSyncMode, setLocalVoSyncMode] = useState<'pad' | 'speed'>('pad');
   const [rendering, setRendering] = useState(false);
 
@@ -707,7 +711,7 @@ export const LocalWorkspacePage: React.FC<Props> = ({
         <div className="grid grid-cols-2 gap-2">
           {cands.map((c) => (
             <div key={c.path} className="rounded-lg border border-indigo-200/80 bg-white p-1.5 space-y-1.5">
-              <img src={mediaUrl(c.path)} alt={c.filename} className="h-32 w-full rounded object-contain bg-slate-900" />
+              <img src={mediaUrl(c.path, false, 480)} alt={c.filename} className="h-32 w-full rounded object-contain bg-slate-900" />
               <button
                 type="button"
                 disabled={isKeyBusy(`pick-${shot.id}-${slot}`)}
@@ -1000,7 +1004,12 @@ export const LocalWorkspacePage: React.FC<Props> = ({
     if (!activeEpId) return;
     setFlowPackBusy(true);
     try {
-      const res = await api.post<{ pack_dir: string; checklist_path: string; copied_count?: number }>(
+      const res = await api.post<{
+        pack_dir: string;
+        checklist_path: string;
+        copied_count?: number;
+        duration_warnings?: Array<{ shot_no: number; warning: string }>;
+      }>(
         `/api/episodes/${activeEpId}/prepare-manual-flow-pack`,
         {
           clear_existing: true,
@@ -1010,7 +1019,15 @@ export const LocalWorkspacePage: React.FC<Props> = ({
           video_count: flowVideoCount,
         }
       );
-      notify('已生成手动 Flow 发车包（编号首尾帧 + 逐镜Flow提示词清单.md），正在打开文件夹！');
+      const warnCnt = (res.duration_warnings || []).length;
+      if (warnCnt > 0) {
+        notify(
+          `已生成手动 Flow 发车包（含 ${warnCnt} 条时长红线预警，已在清单顶部标明），正在打开文件夹！`,
+          'err'
+        );
+      } else {
+        notify('已生成手动 Flow 发车包（编号首尾帧 + 逐镜Flow提示词清单.md），正在打开文件夹！');
+      }
       if (res.checklist_path) await revealFileLocation(res.checklist_path);
     } catch (err: any) {
       notify(err?.message || '生成手动 Flow 发车包失败', 'err');
@@ -1603,6 +1620,7 @@ export const LocalWorkspacePage: React.FC<Props> = ({
           {
             hdr_hlg: useHdr,
             burn_subtitles: localBurnSubtitles,
+            normalize_lufs: localNormalizeLufs,
             vo_sync_mode: localVoSyncMode,
             async_mode: true,
           }
@@ -1647,6 +1665,7 @@ export const LocalWorkspacePage: React.FC<Props> = ({
           {
             gpu_tier: colabGpuTier,
             task_mode: colabTaskMode,
+            upscale_model: colabUpscaleModel,
             hdr_hlg: colabHdrHlg,
             burn_subtitles: colabBurnSubtitles,
             vo_sync_mode: localVoSyncMode,
@@ -1660,9 +1679,11 @@ export const LocalWorkspacePage: React.FC<Props> = ({
           const modeCn =
             res.mode === 'upscale_4k_30fps'
               ? `真 AI 4K/30fps ${colabHdrHlg ? '10-bit HLG HDR ' : ''}电影感母带`
-              : res.mode === 'ai_60fps_1080p'
-                ? '真 AI 1080p/60fps 补帧'
-                : `真 AI 4K/60fps ${colabHdrHlg ? 'HLG HDR ' : ''}母带`;
+              : res.mode === 'upscale_4k_to_1080p_30fps'
+                ? `真 AI 4K 超采样 1080p ${colabHdrHlg ? '10-bit HLG HDR ' : ''}省流母带`
+                : res.mode === 'ai_60fps_1080p'
+                  ? '真 AI 1080p/60fps 补帧'
+                  : `真 AI 4K/60fps ${colabHdrHlg ? 'HLG HDR ' : ''}母带`;
           notify(`Colab (${res.gpu_tier || colabGpuTier}) ${modeCn}已完成并拉回本机，云端 GPU 已自动释放！`);
           await loadTimeline(activeEpId);
           await loadEpisodeShots(activeEpId);
@@ -2453,7 +2474,7 @@ export const LocalWorkspacePage: React.FC<Props> = ({
                           )}
                         </div>
                         {box.path ? (
-                          <img src={mediaUrl(box.path)} alt={a.name} className="h-28 w-full rounded-lg object-cover bg-slate-900" />
+                          <img src={mediaUrl(box.path, false, 480)} alt={a.name} className="h-28 w-full rounded-lg object-cover bg-slate-900" />
                         ) : (
                           <div className="h-28 flex items-center justify-center rounded-lg border border-dashed border-slate-300 bg-white text-[11px] text-slate-400">
                             未上传
@@ -2534,7 +2555,7 @@ export const LocalWorkspacePage: React.FC<Props> = ({
                       <div className="grid grid-cols-2 gap-2">
                         {assetCandidates[a.id].map((c) => (
                           <div key={c.path} className="rounded-lg border border-indigo-200/80 bg-white p-1.5 space-y-1">
-                            <img src={mediaUrl(c.path)} alt={c.filename} className="h-28 w-full rounded object-contain bg-slate-900" />
+                            <img src={mediaUrl(c.path, false, 480)} alt={c.filename} className="h-28 w-full rounded object-contain bg-slate-900" />
                             <button
                               type="button"
                               disabled={isKeyBusy(`asset-pick-${a.id}`)}
@@ -2822,7 +2843,7 @@ export const LocalWorkspacePage: React.FC<Props> = ({
                             </div>
                             <div className={`relative rounded-xl overflow-hidden border h-40 flex items-center justify-center ${s.start_frame_path ? 'bg-slate-900 border-slate-200' : 'bg-slate-50 border-dashed border-slate-300'}`}>
                               {s.start_frame_path ? (
-                                <img src={mediaUrl(s.start_frame_path)} alt={`${s.shot_title}-首帧`} className="h-full w-full object-contain" />
+                                <img src={mediaUrl(s.start_frame_path, false, 480)} alt={`${s.shot_title}-首帧`} className="h-full w-full object-contain" />
                               ) : (
                                 <div className="text-center text-[11px] text-slate-400 px-2">待定首帧图</div>
                               )}
@@ -2853,7 +2874,7 @@ export const LocalWorkspacePage: React.FC<Props> = ({
                             </div>
                             <div className={`relative rounded-xl overflow-hidden border h-40 flex items-center justify-center ${s.end_frame_path ? 'bg-slate-900 border-violet-200' : 'bg-violet-50/40 border-dashed border-violet-300'}`}>
                               {s.end_frame_path ? (
-                                <img src={mediaUrl(s.end_frame_path)} alt={`${s.shot_title}-尾帧`} className="h-full w-full object-contain" />
+                                <img src={mediaUrl(s.end_frame_path, false, 480)} alt={`${s.shot_title}-尾帧`} className="h-full w-full object-contain" />
                               ) : (
                                 <div className="text-center text-[11px] text-violet-600/80 px-2">待定尾帧图（Frames to Video）</div>
                               )}
@@ -2864,7 +2885,7 @@ export const LocalWorkspacePage: React.FC<Props> = ({
                         <div className={`relative rounded-xl overflow-hidden border h-44 flex items-center justify-center ${s.start_frame_path ? 'bg-slate-900 border-slate-200' : 'bg-slate-50 border-dashed border-slate-300'}`}>
                           {s.start_frame_path ? (
                             <>
-                              <img src={mediaUrl(s.start_frame_path)} alt={s.shot_title} className="h-full w-full object-contain" />
+                              <img src={mediaUrl(s.start_frame_path, false, 480)} alt={s.shot_title} className="h-full w-full object-contain" />
                               <div className="absolute top-2 right-2 flex items-center gap-1">
                                 <button
                                   type="button"
@@ -3277,7 +3298,7 @@ export const LocalWorkspacePage: React.FC<Props> = ({
                         </div>
                         <div className={`h-36 rounded-lg overflow-hidden border flex items-center justify-center ${activeShot.start_frame_path ? 'bg-slate-900 border-slate-200' : 'bg-white border-dashed border-slate-300'}`}>
                           {activeShot.start_frame_path ? (
-                            <img src={mediaUrl(activeShot.start_frame_path)} alt="首帧" className="h-full w-full object-contain" />
+                            <img src={mediaUrl(activeShot.start_frame_path, false, 480)} alt="首帧" className="h-full w-full object-contain" />
                           ) : (
                             <span className="text-[11px] text-slate-400">未上传首帧（可下方收件箱一键认领）</span>
                           )}
@@ -3320,7 +3341,7 @@ export const LocalWorkspacePage: React.FC<Props> = ({
                         </div>
                         <div className={`h-36 rounded-lg overflow-hidden border flex items-center justify-center ${activeShot.end_frame_path ? 'bg-slate-900 border-violet-200' : 'bg-white border-dashed border-violet-300'}`}>
                           {activeShot.end_frame_path ? (
-                            <img src={mediaUrl(activeShot.end_frame_path)} alt="尾帧" className="h-full w-full object-contain" />
+                            <img src={mediaUrl(activeShot.end_frame_path, false, 480)} alt="尾帧" className="h-full w-full object-contain" />
                           ) : (
                             <span className="text-[11px] text-violet-500">未上传尾帧（可下方收件箱认领为尾帧图）</span>
                           )}
@@ -4042,15 +4063,35 @@ export const LocalWorkspacePage: React.FC<Props> = ({
                     <select
                       value={colabTaskMode}
                       onChange={(e) =>
-                        setColabTaskMode(e.target.value as 'upscale_4k_30fps' | 'upscale_4k_60fps' | 'ai_60fps_1080p')
+                        setColabTaskMode(
+                          e.target.value as
+                            | 'upscale_4k_30fps'
+                            | 'upscale_4k_to_1080p_30fps'
+                            | 'upscale_4k_60fps'
+                            | 'ai_60fps_1080p'
+                        )
                       }
                       className="studio-input flex-1 rounded px-2 py-1 text-xs"
                     >
                       <option value="upscale_4k_30fps">真 AI 4K/30fps HLG HDR（推荐电影感）</option>
+                      <option value="upscale_4k_to_1080p_30fps">真 AI 4K 超采样直出 1080p（省 80% 流量 · 高锐度）</option>
                       <option value="upscale_4k_60fps">真 AI 4K + 60fps（精修补帧母带）</option>
                       <option value="ai_60fps_1080p">真 AI 1080p 60fps（极速丝滑）</option>
                     </select>
                   </div>
+                  {colabTaskMode !== 'ai_60fps_1080p' && (
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-slate-600 shrink-0">超分模型：</span>
+                      <select
+                        value={colabUpscaleModel}
+                        onChange={(e) => setColabUpscaleModel(e.target.value as 'general' | 'anime')}
+                        className="studio-input flex-1 rounded px-2 py-1 text-xs"
+                      >
+                        <option value="general">写实通用（realesr-general-x4v3）</option>
+                        <option value="anime">2D / 3D 动画专用（realesr-animevideov3）</option>
+                      </select>
+                    </div>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
                   <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
@@ -4083,9 +4124,11 @@ export const LocalWorkspacePage: React.FC<Props> = ({
                     ? 'Colab 云端 AI 处理中...'
                     : colabTaskMode === 'upscale_4k_30fps'
                       ? `派发 Colab (${colabGpuTier}) 4K/30fps ${colabHdrHlg ? 'HLG HDR ' : ''}母带`
-                      : colabTaskMode === 'ai_60fps_1080p'
-                        ? `派发 Colab (${colabGpuTier}) 1080p/60fps 补帧`
-                        : `派发 Colab (${colabGpuTier}) 4K/60fps ${colabHdrHlg ? 'HLG HDR ' : ''}母带`}
+                      : colabTaskMode === 'upscale_4k_to_1080p_30fps'
+                        ? `派发 Colab (${colabGpuTier}) 4K 超采样 1080p ${colabHdrHlg ? 'HLG ' : ''}省流版`
+                        : colabTaskMode === 'ai_60fps_1080p'
+                          ? `派发 Colab (${colabGpuTier}) 1080p/60fps 补帧`
+                          : `派发 Colab (${colabGpuTier}) 4K/60fps ${colabHdrHlg ? 'HLG HDR ' : ''}母带`}
                 </button>
                 <div className="grid grid-cols-2 gap-2">
                   <button
@@ -4133,6 +4176,18 @@ export const LocalWorkspacePage: React.FC<Props> = ({
                       className="accent-sky-600"
                     />
                     烧录黄金安全区字幕
+                  </label>
+                  <label
+                    title="开启后混音总输出追加 -14 LUFS 广播/短视频平台标准响度统一（loudnorm）"
+                    className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={localNormalizeLufs}
+                      onChange={(e) => setLocalNormalizeLufs(e.target.checked)}
+                      className="accent-sky-600"
+                    />
+                    -14 LUFS 响度统一
                   </label>
                 </div>
                 <div className="pt-1.5 space-y-1 text-xs">
@@ -4257,7 +4312,7 @@ export const LocalWorkspacePage: React.FC<Props> = ({
                           <span className="font-semibold text-slate-800 truncate">{c.label || `#${c.index}`}</span>
                           <span className="text-violet-700 font-medium">{c.ratio}</span>
                         </div>
-                        <img src={mediaUrl(c.path)} alt={c.label || ''} className="h-32 w-full rounded-lg object-contain bg-slate-900" />
+                        <img src={mediaUrl(c.path, false, 480)} alt={c.label || ''} className="h-32 w-full rounded-lg object-contain bg-slate-900" />
                         <button
                           type="button"
                           disabled={coverBusy}

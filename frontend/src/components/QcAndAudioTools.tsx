@@ -491,9 +491,63 @@ export const BatchTtsAndVoPanel: React.FC<BatchTtsAndVoPanelProps> = ({
   const [submittingTts, setSubmittingTts] = useState(false);
   const [shotBusyMap, setShotBusyMap] = useState<Record<number, boolean>>({});
   const [audioNonce, setAudioNonce] = useState<Record<number, number>>({});
+  const [rmsBusy, setRmsBusy] = useState(false);
+  const [rmsMap, setRmsMap] = useState<
+    Record<number, { status: 'ok' | 'warn' | 'fatal'; mean_volume_db: number | null; warnings: string[] }>
+  >({});
 
   const shotsWithText = shots.filter((s) => Boolean((s.cn_dialogue || s.subtitle_text || '').trim()));
   const voReadyCount = shots.filter((s) => Boolean((s.vo_file_path || '').trim())).length;
+
+  const handleCheckDialogueRms = async () => {
+    if (!episodeId) return;
+    setRmsBusy(true);
+    try {
+      const res = await api.post<{
+        ok: boolean;
+        blocked: boolean;
+        checked_count: number;
+        fatal_count: number;
+        warning_count: number;
+        shots: Array<{
+          shot_id: number;
+          status: 'ok' | 'warn' | 'fatal';
+          mean_volume_db: number | null;
+          warnings: string[];
+        }>;
+      }>(`/api/episodes/${episodeId}/qc-dialogue-rms`, {});
+      const nextMap: Record<
+        number,
+        { status: 'ok' | 'warn' | 'fatal'; mean_volume_db: number | null; warnings: string[] }
+      > = {};
+      for (const item of res.shots || []) {
+        if (item.shot_id) {
+          nextMap[item.shot_id] = {
+            status: item.status,
+            mean_volume_db: item.mean_volume_db,
+            warnings: item.warnings || [],
+          };
+        }
+      }
+      setRmsMap(nextMap);
+      if (res.checked_count === 0) {
+        notify('当前尚无已绑定的旁白干声文件可体检');
+      } else if (res.blocked) {
+        notify(
+          `VO 响度体检触发静音熔断：${res.fatal_count} 镜 < -35 dB 或空音轨（已标红，严禁直接出片）`,
+          'err'
+        );
+      } else if (res.warning_count > 0) {
+        notify(`VO 响度体检完成（${res.checked_count} 镜）：无静音熔断，${res.warning_count} 镜响度偏离建议区间`, 'err');
+      } else {
+        notify(`逐句 VO 响度体检全部通过（${res.checked_count} 镜均在安全响度区间）！`);
+      }
+    } catch (err: any) {
+      notify(err?.message || '逐句 VO 响度体检失败', 'err');
+    } finally {
+      setRmsBusy(false);
+    }
+  };
 
   const handleLanguageChange = (nextLang: string) => {
     setLanguage(nextLang);
@@ -591,21 +645,34 @@ export const BatchTtsAndVoPanel: React.FC<BatchTtsAndVoPanelProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setModalOpen(true)}
-          disabled={!episodeId || shotsWithText.length === 0 || activeTtsRunning}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-45 cursor-pointer"
-        >
-          {activeTtsRunning ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <Sparkles className="h-3.5 w-3.5" />
-          )}
-          {activeTtsRunning
-            ? '后台批量 TTS 配音中...'
-            : `一键批量生成多语种 TTS 旁白 (${shotsWithText.length}镜 · ~$${(shotsWithText.length * ttsPricePerShot).toFixed(2)})`}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleCheckDialogueRms}
+            disabled={!episodeId || voReadyCount === 0 || rmsBusy}
+            title="逐句扫描所有已绑定 VO 干声的平均 dB 响度（< -35 dB 触发静音熔断告警，防有字幕没声音）"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-45 cursor-pointer"
+          >
+            {rmsBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Activity className="h-3.5 w-3.5" />}
+            {rmsBusy ? '响度扫描中...' : '逐句 VO 响度体检'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setModalOpen(true)}
+            disabled={!episodeId || shotsWithText.length === 0 || activeTtsRunning}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-45 cursor-pointer"
+          >
+            {activeTtsRunning ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Sparkles className="h-3.5 w-3.5" />
+            )}
+            {activeTtsRunning
+              ? '后台批量 TTS 配音中...'
+              : `一键批量生成多语种 TTS 旁白 (${shotsWithText.length}镜 · ~$${(shotsWithText.length * ttsPricePerShot).toFixed(2)})`}
+          </button>
+        </div>
       </div>
 
       {/* 逐镜旁白控件列表 */}
@@ -638,6 +705,22 @@ export const BatchTtsAndVoPanel: React.FC<BatchTtsAndVoPanelProps> = ({
                   ) : (
                     <span className="inline-flex items-center gap-0.5 rounded bg-slate-100 border border-slate-200 px-1.5 py-0.5 text-[10px] text-slate-500">
                       <VolumeX className="h-2.5 w-2.5" /> 纯字幕（无旁白）
+                    </span>
+                  )}
+                  {rmsMap[s.id] && (
+                    <span
+                      title={rmsMap[s.id].warnings.join('；') || '响度正常'}
+                      className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] font-mono font-semibold ${
+                        rmsMap[s.id].status === 'fatal'
+                          ? 'bg-rose-50 border-rose-300 text-rose-700'
+                          : rmsMap[s.id].status === 'warn'
+                            ? 'bg-amber-50 border-amber-300 text-amber-800'
+                            : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                      }`}
+                    >
+                      {rmsMap[s.id].status === 'fatal'
+                        ? `熔断 ${rmsMap[s.id].mean_volume_db ?? '空'} dB`
+                        : `${rmsMap[s.id].mean_volume_db ?? '--'} dB`}
                     </span>
                   )}
                 </div>

@@ -1,6 +1,6 @@
 # Antigravity Video Studio
 
-[![Version](https://img.shields.io/badge/Version-v1.0.1-10b981.svg)](https://github.com/a78c7/antigravity-video-studio/releases)
+[![Version](https://img.shields.io/badge/Version-v1.0.2-10b981.svg)](https://github.com/a78c7/antigravity-video-studio/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-2563eb.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](pyproject.toml)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-64748b.svg)](#quick-start-b-manual-cli-launch-macos--linux--windows)
@@ -72,6 +72,16 @@ flowchart LR
 ```
 
 ---
+
+## What's New in v1.0.2
+
+- **Hardened Manual Google Flow Dispatch Packs**: Injects an explicit parameter header `[Model | Mode | Aspect Ratio | Duration | Resolution]` on line 1 of every shot prompt block, enforces **Flow duration guardrails** (3–15s single start frame, max 10s `Frames to Video`, max 8s Veo 3.1 Lite), and supports optional `open_folder` auto-reveal.
+- **Audio Mixing & Anti-Hallucination QC Gates**:
+  - Tightened 3-track BGM sidechain ducking release (`350ms → 140ms`) for crisper music recovery, plus optional **`-14 LUFS`** loudness normalization (`normalize_lufs`);
+  - **Per-Shot VO RMS Silence Circuit-Breaker (`/qc-dialogue-rms`)**: Automatically flags any voiceover line `< -35 dB` or empty audio track as fatal so "subtitles with silent audio" never slips through;
+  - **Video-Stripped Blind Audio-Only ASR Audit (`/qc-blind-asr`)**: Strips video frames and burned-in subtitles via `ffmpeg -vn` before audio-only transcription and script comparison (`< 90%` triggers a P0 block), eliminating subtitle-anchored AI review hallucinations.
+- **Anime Upscaler & Bandwidth-Saving 4K-to-1080p Colab Mastering**: Choose between photorealistic (`realesr-general-x4v3`) and **2D/3D animation (`realesr-animevideov3`)** Real-ESRGAN models, plus the new `upscale_4k_to_1080p_30fps` mode (4K AI upscale downsampled on Colab to 1080p — crisp 4K detail at ~80% less download bandwidth).
+- **Snappy Storyboard & Asset Galleries**: Added thread-safe Pillow thumbnail LRU caching (`GET /api/media?w=...`) with HTTP `ETag` / `304 Not Modified`, alongside upgraded `skills/agvs-director` director guardrails (1:1 zoomed hand checks, credit protection, and blind-audio final audit).
 
 ## What's New in v1.0.1
 

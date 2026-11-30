@@ -25,6 +25,7 @@ from ..config import DATA_DIR, MEDIA_DIR, load_config
 from ..db import db_ctx, now_str, rows_to_dicts
 from ..flow_compiler import AUDIO_STRATEGIES, FLOW_MODES, compile_shot_prompts
 from ..jobs import JobCancelledError, JobContext, cancel_job, get_job, list_jobs, submit_job
+from ..llm import transcribe_audio_wav
 from ..media_ops import (
     build_master_base_mp4,
     export_fcpxml,
@@ -34,7 +35,13 @@ from ..media_ops import (
     probe_media,
     resolve_shot_clip_duration,
 )
-from ..qc_ops import build_contact_sheet, inspect_video_shot
+from ..qc_ops import (
+    build_contact_sheet,
+    compute_script_match_ratio,
+    extract_blind_audio_wav,
+    inspect_dialogue_rms,
+    inspect_video_shot,
+)
 from ..worker_colab import dispatch_episode_to_colab
 
 router = APIRouter(prefix="/api", tags=["delivery"])
@@ -131,7 +138,8 @@ def cancel_async_job(job_id: int) -> dict[str, Any]:
 
 class DispatchColabRequest(BaseModel):
     gpu_tier: str = "L4"
-    task_mode: str = "upscale_4k_30fps"  # 'upscale_4k_30fps' | 'upscale_4k_60fps' | 'ai_60fps_1080p' | 'probe_gpu'
+    task_mode: str = "upscale_4k_30fps"  # 'upscale_4k_30fps' | 'upscale_4k_to_1080p_30fps' | 'upscale_4k_60fps' | 'ai_60fps_1080p' | 'probe_gpu'
+    upscale_model: str = "general"  # 'general'（写实通用 realesr-general-x4v3）| 'anime'（2D/3D 动画 realesr-animevideov3）
     hdr_hlg: bool = True
     burn_subtitles: bool = True
     vo_sync_mode: str = "pad"  # 'pad' | 'speed'
@@ -143,6 +151,7 @@ class RenderLocalRequest(BaseModel):
     burn_subtitles: bool = False
     bgm_volume: float | None = None
     vo_sync_mode: str = "pad"  # 'pad' | 'speed'
+    normalize_lufs: bool = False  # 可选开启 -14 LUFS 平台标准响度统一
     async_mode: bool = False
 
 
@@ -158,6 +167,19 @@ class QcInspectVideosRequest(BaseModel):
     resolution_label: str | None = None  # 可选 '360p' | '720p' | '1080p'，留空取最新/定稿视频
     shot_ids: list[int] | None = None
     cols: int = 1
+
+
+class QcDialogueRmsRequest(BaseModel):
+    shot_ids: list[int] | None = None
+    fatal_floor_db: float = -35.0
+    target_min_db: float = -24.0
+    target_max_db: float = -12.0
+
+
+class QcBlindAsrRequest(BaseModel):
+    video_path: str = ""  # 留空自动取本集最新成片（latest_output_path）
+    transcript_text: str | None = None  # 可选：若已用本地 Whisper 等工具转录可直接传入比对；为 None 时自动纯音轨盲听转录
+    pass_threshold: float = 0.90  # 匹配率低于 90% 触发 P0 拦截告警
 
 
 class CliGenerateCoversRequest(BaseModel):
@@ -570,26 +592,32 @@ def dispatch_episode_colab(
     """
     通过 Google Colab 官方 API & 官方 CLI（google-colab-cli）直接派发云端 GPU 任务：
     - upscale_4k_30fps（默认）：上传真 1080p 三轨音频基准片，云端 GPU 跑 Real-ESRGAN v3 4K 超分 + 10-bit HLG HDR + 黄金安全区字幕（保源帧率电影感）；
+    - upscale_4k_to_1080p_30fps：云端 GPU 先跑 4K AI 超分再抗锯齿压回 1080p 交付（细节锐度接近 4K、回传体积省 ~80%）；
     - upscale_4k_60fps：云端 GPU 跑 RIFE v4.26 60fps + Real-ESRGAN v3 4K 超分 + HLG HDR；
     - ai_60fps_1080p：云端 GPU 仅跑真 AI RIFE v4.26 60fps 极速补帧（保持 1080p，省 CU 极速交付）；
     - probe_gpu：租用指定 GPU（默认 L4 防排队）跑 15 秒冒烟实测并自动销毁 VM；
+    - 支持 `upscale_model`: `general`（写实通用 `realesr-general-x4v3`）| `anime`（2D/3D 动画 `realesr-animevideov3`）；
     - 支持 async_mode=True 走轻量异步任务队列，实时汇报进度与支持取消。
     """
     req = body or DispatchColabRequest()
-    valid_modes = ("upscale_4k_30fps", "upscale_4k_60fps", "ai_60fps_1080p", "probe_gpu")
+    valid_modes = ("upscale_4k_30fps", "upscale_4k_to_1080p_30fps", "upscale_4k_60fps", "ai_60fps_1080p", "probe_gpu")
     if req.task_mode not in valid_modes:
         raise HTTPException(status_code=400, detail=f"不支持的 task_mode: {req.task_mode}，可选：{', '.join(valid_modes)}")
+    upscale_model = (req.upscale_model or "general").strip().lower()
+    if upscale_model not in ("general", "anime"):
+        raise HTTPException(status_code=400, detail=f"不支持的 upscale_model: {upscale_model}，可选：general | anime")
     vo_sync_mode = _normalize_vo_sync_mode(req.vo_sync_mode)
 
     with db_ctx() as conn:
         proj, ep, items, _ = _collect_timeline(conn, episode_id)
-    if req.task_mode in ("upscale_4k_30fps", "upscale_4k_60fps", "ai_60fps_1080p") and not items:
+    if req.task_mode in ("upscale_4k_30fps", "upscale_4k_to_1080p_30fps", "upscale_4k_60fps", "ai_60fps_1080p") and not items:
         raise HTTPException(status_code=400, detail="当前没有已定稿的分镜视频，无法派发至 Colab 云端增强。")
 
     bundle = make_export_bundle_dir(proj["slug"], ep["ep_number"])
     job_type_map = {
         "probe_gpu": "colab_gpu_probe",
         "upscale_4k_30fps": "colab_ai_4k30",
+        "upscale_4k_to_1080p_30fps": "colab_ai_4k_to_1080p",
         "upscale_4k_60fps": "colab_ai_4k60",
         "ai_60fps_1080p": "colab_ai_1080p60",
     }
@@ -600,11 +628,14 @@ def dispatch_episode_colab(
             ctx.check_cancelled()
             ctx.update(
                 progress_pct=5,
-                stage_msg=f"正在准备 Colab {req.gpu_tier} 云端任务（{req.task_mode}）...",
+                stage_msg=f"正在准备 Colab {req.gpu_tier} 云端任务（{req.task_mode} · {upscale_model}）...",
             )
         srt_kwargs = _filter_supported_kwargs(export_srt, {"vo_sync_mode": vo_sync_mode})
         srt_path = export_srt(items, bundle / f"E{ep['ep_number']:02d}_colab.srt", **srt_kwargs) if items else bundle / "empty.srt"
-        colab_extra: dict[str, Any] = {"vo_sync_mode": vo_sync_mode}
+        colab_extra: dict[str, Any] = {
+            "vo_sync_mode": vo_sync_mode,
+            "upscale_model": upscale_model,
+        }
         if ctx is not None:
             colab_extra["progress_cb"] = _make_job_progress_cb(ctx)
             colab_extra["cancel_check"] = ctx.is_cancelled
@@ -721,7 +752,9 @@ def render_episode_local_preview(
             ctx.check_cancelled()
             ctx.update(progress_pct=25, stage_msg=f"正在本机渲染 1080p 三轨混音成片（VO 对齐：{vo_sync_mode}）...")
 
-        render_extra: dict[str, Any] = {}
+        render_extra: dict[str, Any] = {
+            "normalize_lufs": bool(req.normalize_lufs),
+        }
         if ctx is not None:
             render_extra["progress_cb"] = _make_job_progress_cb(ctx)
             render_extra["cancel_check"] = ctx.is_cancelled
@@ -767,6 +800,7 @@ def render_episode_local_preview(
             "fps": res.get("fps", 30),
             "hdr_hlg": bool(res.get("hdr_hlg", req.hdr_hlg)),
             "burn_subtitles": bool(res.get("burned_subtitles", req.burn_subtitles)),
+            "normalize_lufs": bool(res.get("normalize_lufs", req.normalize_lufs)),
             "vo_sync_mode": res.get("vo_sync_mode", vo_sync_mode),
             "bgm_volume": bgm_vol,
             "has_bgm": bool(res.get("has_bgm", False)),
@@ -1303,6 +1337,121 @@ def qc_inspect_episode_videos(
         "overview_sheet_path": overview_sheet_path,
         "qc_overview_path": overview_sheet_path,
         "shots": inspected,
+    }
+
+
+@router.post("/episodes/{episode_id}/qc-dialogue-rms")
+def qc_episode_dialogue_rms(
+    episode_id: int,
+    body: QcDialogueRmsRequest | None = None,
+) -> dict[str, Any]:
+    """
+    逐句对白 VO 响度硬校验（静音防熔断）：
+    - 扫描本集已绑定 `vo_file_path` 的镜头干声，均值 `< -35 dB` 或空音轨触发 `fatal` 熔断（`blocked=True`）；
+    - 超出推荐响度范围（`-24 ~ -12 dB`）或峰值接近削波（`> -0.3 dB`）给出 `warn` 告警。
+    """
+    req = body or QcDialogueRmsRequest()
+    with db_ctx() as conn:
+        ep_row = conn.execute("SELECT id FROM episodes WHERE id = ?", (episode_id,)).fetchone()
+        if not ep_row:
+            raise HTTPException(status_code=404, detail="分集不存在")
+        shots = rows_to_dicts(
+            conn.execute("SELECT * FROM shots WHERE episode_id = ? ORDER BY shot_no ASC, id ASC", (episode_id,)).fetchall()
+        )
+
+    if req.shot_ids:
+        allow_ids = {int(i) for i in req.shot_ids}
+        shots = [s for s in shots if int(s["id"]) in allow_ids]
+
+    report = inspect_dialogue_rms(
+        shots,
+        fatal_floor_db=float(req.fatal_floor_db),
+        target_min_db=float(req.target_min_db),
+        target_max_db=float(req.target_max_db),
+    )
+    return {
+        "episode_id": episode_id,
+        **report,
+    }
+
+
+@router.post("/episodes/{episode_id}/qc-blind-asr")
+def qc_episode_blind_asr(
+    episode_id: int,
+    body: QcBlindAsrRequest | None = None,
+) -> dict[str, Any]:
+    """
+    剥离画面盲听 ASR 审片（反字幕锚定幻觉硬门禁）：
+    1. 先用 `ffmpeg -vn` 彻底剥离视频画面与硬字幕，仅提取 16kHz 单声道纯音轨 WAV；
+    2. 仅基于纯音轨执行语音转录（或接收本地 Whisper 等工具预转录的 `transcript_text`）；
+    3. 与本集分镜剧本台词逐字比对，匹配率低于 `pass_threshold`（默认 90%）即判 `p0_blocked=True`。
+    """
+    req = body or QcBlindAsrRequest()
+    with db_ctx() as conn:
+        ep_row = conn.execute("SELECT * FROM episodes WHERE id = ?", (episode_id,)).fetchone()
+        if not ep_row:
+            raise HTTPException(status_code=404, detail="分集不存在")
+        ep = dict(ep_row)
+        proj = dict(conn.execute("SELECT * FROM projects WHERE id = ?", (ep["project_id"],)).fetchone())
+        shots = rows_to_dicts(
+            conn.execute("SELECT * FROM shots WHERE episode_id = ? ORDER BY shot_no ASC, id ASC", (episode_id,)).fetchall()
+        )
+
+    target_video = (req.video_path or ep.get("latest_output_path") or "").strip()
+    if not target_video:
+        raise HTTPException(status_code=400, detail="本集尚未生成成片，请先本地渲染或通过 video_path 指定成片路径。")
+
+    video_p = Path(target_video).expanduser().resolve()
+    data_root = DATA_DIR.resolve()
+    try:
+        video_p.relative_to(data_root)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="仅允许校验本制片台受控目录内的成片视频")
+    if not video_p.exists() or not video_p.is_file():
+        raise HTTPException(status_code=404, detail=f"待校验成片不存在：{video_p.name}")
+
+    bundle = make_export_bundle_dir(proj["slug"], ep["ep_number"])
+    qc_dir = bundle / "qc"
+    qc_dir.mkdir(parents=True, exist_ok=True)
+    blind_wav = qc_dir / f"E{ep['ep_number']:02d}_blind_qa_audio.wav"
+    try:
+        extract_blind_audio_wav(video_p, blind_wav)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    expected_lines: list[str] = []
+    for s in shots:
+        line = (s.get("cn_dialogue") or "").strip() or (s.get("subtitle_text") or "").strip()
+        if line:
+            expected_lines.append(line)
+    expected_text = "\n".join(expected_lines)
+
+    used_model = ""
+    if req.transcript_text is not None:
+        transcript = str(req.transcript_text)
+        transcript_source = "provided"
+    else:
+        try:
+            transcript, used_model = transcribe_audio_wav(blind_wav)
+            transcript_source = "gemini_audio_only"
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"盲听 ASR 语音转录失败：{exc}")
+
+    threshold = max(0.1, min(1.0, float(req.pass_threshold)))
+    match = compute_script_match_ratio(expected_text, transcript, pass_threshold=threshold)
+    rms_report = inspect_dialogue_rms(shots)
+    return {
+        "episode_id": episode_id,
+        "video_path": str(video_p),
+        "blind_audio_path": str(blind_wav.resolve()),
+        "transcript_source": transcript_source,
+        "used_model": used_model,
+        "expected_text": expected_text,
+        "transcript_text": transcript,
+        "rms_report": rms_report,
+        **match,
     }
 
 

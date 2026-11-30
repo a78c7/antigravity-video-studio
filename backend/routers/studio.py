@@ -2327,6 +2327,71 @@ class PrepareManualFlowPackRequest(BaseModel):
     image_count: int = 4
     image_model: str = "Nano Banana 2.1 Pro"
     video_count: int = 2
+    open_folder: bool = False  # 可选：打包完成后自动在当前桌面弹出文件夹窗口（CLI/Agent 调用方便直拖上传）
+
+
+def _open_local_folder(path: Path) -> bool:
+    """跨平台静默在桌面文件管理器中打开目录（仅显式请求 open_folder=True 时触发）"""
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer.exe", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        if shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def _build_flow_param_header(
+    fmode: str,
+    aspect_ratio: str,
+    duration_sec: int,
+    has_end_frame: bool,
+) -> tuple[str, list[str]]:
+    """
+    构造手动 Google Flow 提示词首行明文参数头与时长红线提醒：
+    - 单首帧 / Ingredients（不放尾帧）：支持 3–15s；
+    - 首尾双帧插值（Frames to Video）：官方时长上限 3–10s。
+    """
+    model_name_map = {
+        "omni12_i2v": "Gemini Omni 1.2 Flash",
+        "frames_to_video": "Gemini Omni 1.2 Flash",
+        "omni_extend": "Gemini Omni 1.2 Flash (Extend)",
+        "veo31_lite": "Veo 3.1 Lite",
+        "nb2_frame": "Nano Banana 2.1 Pro",
+    }
+    model_name = model_name_map.get(fmode, fmode)
+    ar = (aspect_ratio or "9:16").strip()
+    ar_desc = f"{ar} Vertical" if ar == "9:16" else (f"{ar} Horizontal" if ar == "16:9" else ar)
+
+    warnings: list[str] = []
+    eff_dur = max(3, int(duration_sec or 6))
+    if fmode == "frames_to_video":
+        mode_desc = "Frames to Video (Start + End Frame, Max 10s)"
+        if eff_dur > 10:
+            warnings.append(f"首尾双帧插值（Frames to Video）官方时长上限为 3–10s，当前规划 {eff_dur}s 建议拆镜或改用单首帧模式")
+            eff_dur = 10
+    elif fmode == "veo31_lite":
+        mode_desc = "Single Start Frame (NO End Frame)"
+        if eff_dur > 8:
+            warnings.append(f"Veo 3.1 Lite 常规档位为 4/6/8s，当前规划 {eff_dur}s 请按 Flow 网页实际档位勾选")
+    elif fmode == "omni_extend":
+        mode_desc = "Extend Previous Clip (+10s)"
+    else:
+        mode_desc = "Single Start Frame / Ingredients (NO End Frame)"
+        if eff_dur > 15:
+            warnings.append(f"单首帧 / Ingredients 模式最长 15s，当前规划 {eff_dur}s 建议拆分")
+            eff_dur = 15
+        if has_end_frame:
+            warnings.append("本镜非首尾双帧模式，上传至 Google Flow 时请仅传首帧（切勿放入尾帧，以免时长上限被锁死在 10s）")
+
+    header = f"[Model: {model_name} | Mode: {mode_desc} | Aspect Ratio: {ar_desc} | Duration: {eff_dur}s | Resolution: 1080p]"
+    return header, warnings
 
 
 def _clean_pack_title(text: str, max_len: int = 10) -> str:
@@ -2647,7 +2712,8 @@ def prepare_episode_manual_flow_pack(
         f"- **生成时间**：{now_str()}",
         f"- **画幅与总时长**：`{proj.get('aspect_ratio') or '9:16'}` · 共 {len(shots)} 镜 · 预计 {total_planned_sec} 秒",
         f"- **发车目录**：`{pack_dir.resolve()}`",
-        "- **操作铁律**：逐镜「一镜一清」→ 拖入对应首/尾帧 → 粘贴下方英文词生成 2 条 → 挑最佳下 **免费 1080p**（绝不点 Flow 4K 烧 50 分）→ 下载到本机下载目录后自动归档并跑 3 帧+音轨体检。",
+        "- **操作铁律**：逐镜「一镜一清」→ 对照首行明文参数头选择模型与时长 → 拖入对应参考图 → 粘贴下方英文词生成 → 挑最佳下 **免费 1080p**（绝不点 Flow 4K 烧 50 分）→ 下载到本机下载目录后自动归档并跑音画体检。",
+        "- **时长红线**：单首帧 / Ingredients（不放尾帧）支持 **3–15 秒**；首尾双帧插值（Frames to Video）上限为 **3–10 秒**。",
         "",
         "## 一、全集速查总表",
         "",
@@ -2667,6 +2733,7 @@ def prepare_episode_manual_flow_pack(
         )
 
     lines.extend(["", "## 二、逐镜参考图与一键复制英文词", ""])
+    all_duration_warnings: list[dict[str, Any]] = []
     for row in shot_pack_rows:
         s = row["shot"]
         compiled = row["compiled"]
@@ -2688,6 +2755,15 @@ def prepare_episode_manual_flow_pack(
             f"{r.get('name')} ({r.get('flow_tag')})" for r in (compiled.get("ref_images") or [])
         ]
         active_guards = compiled.get("active_guards") or []
+        param_header, duration_warnings = _build_flow_param_header(
+            fmode=fmode,
+            aspect_ratio=proj.get("aspect_ratio") or "9:16",
+            duration_sec=int(s.get("duration_sec") or 6),
+            has_end_frame=bool(row["end_filename"]),
+        )
+        for dw in duration_warnings:
+            all_duration_warnings.append({"shot_no": sno, "warning": dw})
+        all_warnings = [*(compiled.get("warnings") or []), *duration_warnings]
 
         lines.extend(
             [
@@ -2708,15 +2784,17 @@ def prepare_episode_manual_flow_pack(
             lines.append(f"- **屏幕字幕**：{s['subtitle_text'].strip()}")
         if compiled.get("flow_entry_guide"):
             lines.append(f"- **实操指引**：{compiled['flow_entry_guide']}")
-        for warn in compiled.get("warnings") or []:
+        for warn in all_warnings:
             lines.append(f"- ⚠️ **注意**：{warn}")
 
+        raw_prompt = (compiled.get("compiled_video_prompt") or "").strip()
         lines.extend(
             [
                 "",
-                "**完整 Flow 视频英文提示词（直接复制粘贴）：**",
+                "**完整 Flow 视频英文提示词（首行含参数速查，直接复制粘贴）：**",
                 "```text",
-                (compiled.get("compiled_video_prompt") or "").strip(),
+                param_header,
+                raw_prompt,
                 "```",
                 "",
             ]
@@ -2724,16 +2802,19 @@ def prepare_episode_manual_flow_pack(
 
     checklist_path = pack_dir / "逐镜Flow提示词清单.md"
     checklist_path.write_text("\n".join(lines), encoding="utf-8")
+    folder_opened = _open_local_folder(pack_dir) if req.open_folder else False
 
     return {
         "episode_id": episode_id,
         "pack_dir": str(pack_dir.resolve()),
         "checklist_path": str(checklist_path.resolve()),
         "prompt_md_path": str(checklist_path.resolve()),
+        "folder_opened": folder_opened,
         "shot_count": len(shots),
         "frame_count": len(copied_frames),
         "asset_count": len(copied_assets),
         "copied_frames": copied_frames,
         "copied_assets": copied_assets,
         "missing_frames": missing_frames,
+        "duration_warnings": all_duration_warnings,
     }

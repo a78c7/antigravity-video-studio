@@ -26,9 +26,20 @@ import zipfile
 from pathlib import Path
 
 RIFE_ZIP_URL = "https://huggingface.co/hzwer/RIFE/resolve/main/RIFEv4.26_0921.zip"
-ESRGAN_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth"
+ESRGAN_MODELS: dict[str, tuple[str, str]] = {
+    "general": (
+        "realesr-general-x4v3.pth",
+        "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth",
+    ),
+    "anime": (
+        "realesr-animevideov3.pth",
+        "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-animevideov3.pth",
+    ),
+}
+ESRGAN_URL = ESRGAN_MODELS["general"][1]
 
-VALID_MODES = ("upscale_4k_30fps", "upscale_4k_60fps", "ai_60fps_1080p")
+VALID_MODES = ("upscale_4k_30fps", "upscale_4k_to_1080p_30fps", "upscale_4k_60fps", "ai_60fps_1080p")
+VALID_UPSCALE_MODELS = tuple(ESRGAN_MODELS.keys())
 
 WARPLAYER_CODE = """import torch
 
@@ -302,10 +313,12 @@ def load_rife_model(cache_dir: Path, device):
     return net
 
 
-def load_esrgan_model(cache_dir: Path, device):
+def load_esrgan_model(cache_dir: Path, device, upscale_model: str = "general"):
     import spandrel
 
-    pth = download_file(ESRGAN_URL, cache_dir / "realesr-general-x4v3.pth")
+    model_key = upscale_model if upscale_model in ESRGAN_MODELS else "general"
+    fname, url = ESRGAN_MODELS[model_key]
+    pth = download_file(url, cache_dir / fname)
     desc = spandrel.ModelLoader(device=device).load_from_file(str(pth))
     model = desc.model.to(device).eval()
     if device.type == "cuda":
@@ -529,6 +542,7 @@ def process_video(
     output_path: Path,
     *,
     mode: str = "upscale_4k_30fps",
+    upscale_model: str = "general",
     target_w: int = 2160,
     target_h: int = 3840,
     target_fps: int = 30,
@@ -542,8 +556,10 @@ def process_video(
         raise ValueError(f"不支持的处理模式：{mode}（可选：{', '.join(VALID_MODES)}）")
 
     t_start = time.time()
-    do_upscale = mode in ("upscale_4k_30fps", "upscale_4k_60fps")
+    do_upscale = mode in ("upscale_4k_30fps", "upscale_4k_to_1080p_30fps", "upscale_4k_60fps")
+    is_4k_output = mode in ("upscale_4k_30fps", "upscale_4k_60fps")
     do_rife = mode in ("upscale_4k_60fps", "ai_60fps_1080p")
+    eff_upscale_model = upscale_model if upscale_model in ESRGAN_MODELS else "general"
     need_sub = bool(srt_path and srt_path.exists() and srt_path.stat().st_size > 10)
     ensure_system_tools(need_cjk_font=need_sub)
     if do_upscale:
@@ -555,19 +571,27 @@ def process_video(
     tile_size = 1120 if vram_gb >= 20.0 else 640
 
     src_w, src_h, src_fps, src_dur, has_audio, audio_codec = probe_video(input_path)
-    out_w, out_h = (target_w, target_h) if do_upscale else (src_w, src_h)
+    if mode == "upscale_4k_to_1080p_30fps":
+        # 4K AI 超分后抗锯齿超采样直出 1080p（省 ~80% 下载流量且锐度远超原生 1080p）
+        out_w, out_h = (1080, 1920) if src_h >= src_w else (1920, 1080)
+    elif is_4k_output:
+        out_w, out_h = (target_w, target_h)
+    else:
+        out_w, out_h = (src_w, src_h)
     out_fps = float(target_fps) if do_rife else round(src_fps, 3)
     rife_scale = 0.5 if max(out_w, out_h) >= 2400 else 1.0
 
     print(
-        f"[AI Master] Device={gpu_name} ({vram_gb:.1f}GB) | Mode={mode} | HDR_HLG={hdr_hlg} | "
+        f"[AI Master] Device={gpu_name} ({vram_gb:.1f}GB) | Mode={mode} | Upscaler={eff_upscale_model} | HDR_HLG={hdr_hlg} | "
         f"Source={src_w}x{src_h}@{src_fps:.3f}fps ({src_dur:.2f}s) -> Target={out_w}x{out_h}@{out_fps}fps | tile={tile_size}",
         flush=True,
     )
 
     cache_dir = Path("/content/.agvs_ai_cache")
     rife_net = load_rife_model(cache_dir, device) if do_rife else None
-    esrgan_model, esrgan_scale = (load_esrgan_model(cache_dir, device) if do_upscale else (None, 1))
+    esrgan_model, esrgan_scale = (
+        load_esrgan_model(cache_dir, device, upscale_model=eff_upscale_model) if do_upscale else (None, 1)
+    )
 
     use_hevc_nvenc = bool(
         hdr_hlg and device.type == "cuda" and _probe_encoder_works("hevc_nvenc", "p010le", ["-profile:v", "main10"])
@@ -596,7 +620,7 @@ def process_video(
             out_fps=out_fps,
             has_audio=has_audio,
             audio_codec=audio_codec,
-            do_upscale=do_upscale,
+            do_upscale=is_4k_output,
             hdr_hlg=hdr_hlg,
             ass_path=ass_path,
             use_hevc_nvenc=use_hevc_nvenc,
@@ -743,6 +767,7 @@ def main() -> None:
     ap.add_argument("--input", required=True)
     ap.add_argument("--output", required=True)
     ap.add_argument("--mode", default="upscale_4k_30fps", choices=list(VALID_MODES))
+    ap.add_argument("--upscale-model", default="general", choices=list(VALID_UPSCALE_MODELS))
     ap.add_argument("--width", type=int, default=2160)
     ap.add_argument("--height", type=int, default=3840)
     ap.add_argument("--fps", type=int, default=30)
@@ -754,6 +779,7 @@ def main() -> None:
         Path(args.input),
         Path(args.output),
         mode=args.mode,
+        upscale_model=args.upscale_model,
         target_w=args.width,
         target_h=args.height,
         target_fps=args.fps,

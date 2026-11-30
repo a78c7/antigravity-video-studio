@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import re
 import subprocess
 import tempfile
@@ -522,4 +523,187 @@ def inspect_video_shot(
         "status": status,
         "warnings": warnings,
         "summary": summary_cn,
+    }
+
+
+def _probe_audio_volumedetect(audio_path: Path) -> tuple[float | None, float | None]:
+    """用 ffmpeg volumedetect 快速探测音频文件的平均响度(dB)与峰值(dB)"""
+    res = subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-i",
+            str(audio_path),
+            "-af",
+            "volumedetect",
+            "-f",
+            "null",
+            "-",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+    )
+    err = res.stderr or ""
+    m_mean = re.search(r"mean_volume:\s*([-\d.]+)\s*dB", err)
+    m_max = re.search(r"max_volume:\s*([-\d.]+)\s*dB", err)
+    mean_db = round(float(m_mean.group(1)), 2) if m_mean else None
+    max_db = round(float(m_max.group(1)), 2) if m_max else None
+    return mean_db, max_db
+
+
+def inspect_dialogue_rms(
+    shots: list[dict[str, Any]],
+    *,
+    fatal_floor_db: float = -35.0,
+    target_min_db: float = -24.0,
+    target_max_db: float = -12.0,
+) -> dict[str, Any]:
+    """
+    逐句对白 VO 响度硬校验（防静音熔断）：
+    - 仅检查已绑定 `vo_file_path` 的镜头；
+    - 任意句 VO 文件丢失、无有效音轨或均方根平均响度 `< -35 dB` 触发 `fatal` 熔断（`blocked=True`），
+      彻底杜绝「有字幕没声音」的低级翻车；
+    - 超出推荐响度区间（`-24 ~ -12 dB`）或峰值削波（`> -0.3 dB`）标记 `warn`。
+    """
+    results: list[dict[str, Any]] = []
+    fatal_count = 0
+    warning_count = 0
+
+    for s in shots:
+        vo_raw = str(s.get("vo_file_path") or "").strip()
+        if not vo_raw:
+            continue
+        shot_no = int(s.get("shot_no") or 0)
+        vo_path = Path(vo_raw)
+        item_warnings: list[str] = []
+        status = "ok"
+        mean_db: float | None = None
+        max_db: float | None = None
+        dur_sec = 0.0
+
+        if not vo_path.exists() or not vo_path.is_file():
+            status = "fatal"
+            item_warnings.append(f"旁白干声文件不存在：{vo_path.name}")
+        else:
+            meta = probe_media(vo_path)
+            dur_sec = round(float(meta.get("duration_sec") or 0.0), 2)
+            mean_db, max_db = _probe_audio_volumedetect(vo_path)
+            if mean_db is None or dur_sec <= 0.05:
+                status = "fatal"
+                item_warnings.append("旁白干声无法解析有效响度或时长过短，疑似空音轨")
+            elif mean_db < fatal_floor_db:
+                status = "fatal"
+                item_warnings.append(
+                    f"触发静音熔断：均值 {mean_db:.1f} dB < {fatal_floor_db:.1f} dB（严防有字幕无声音）"
+                )
+            else:
+                if mean_db < target_min_db:
+                    status = "warn"
+                    item_warnings.append(f"旁白偏轻：均值 {mean_db:.1f} dB < 建议下限 {target_min_db:.1f} dB")
+                elif mean_db > target_max_db:
+                    status = "warn"
+                    item_warnings.append(f"旁白偏响：均值 {mean_db:.1f} dB > 建议上限 {target_max_db:.1f} dB")
+                if max_db is not None and max_db > -0.3:
+                    status = "warn"
+                    item_warnings.append(f"旁白峰值接近削波：{max_db:.1f} dB > -0.3 dB")
+
+        if status == "fatal":
+            fatal_count += 1
+        elif status == "warn":
+            warning_count += 1
+
+        results.append(
+            {
+                "shot_id": s.get("id"),
+                "shot_no": shot_no,
+                "shot_title": s.get("shot_title") or "",
+                "vo_file_path": str(vo_path),
+                "duration_sec": dur_sec,
+                "mean_volume_db": mean_db,
+                "max_volume_db": max_db,
+                "status": status,
+                "warnings": item_warnings,
+            }
+        )
+
+    return {
+        "ok": fatal_count == 0,
+        "blocked": fatal_count > 0,
+        "checked_count": len(results),
+        "fatal_count": fatal_count,
+        "warning_count": warning_count,
+        "fatal_floor_db": fatal_floor_db,
+        "target_range_db": [target_min_db, target_max_db],
+        "shots": results,
+    }
+
+
+def extract_blind_audio_wav(media_path: Path, out_wav: Path) -> Path:
+    """
+    剥离视频画面与硬字幕（`ffmpeg -vn`），仅导出 16kHz 单声道 PCM WAV 纯音轨供盲听 ASR 审片，
+    彻底消灭多模态模型看硬字幕脑补配音的「字幕锚定幻觉」。
+    """
+    media_path = Path(media_path)
+    out_wav = Path(out_wav)
+    if not media_path.exists() or not media_path.is_file():
+        raise FileNotFoundError(f"待抽音视频不存在：{media_path}")
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(media_path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-acodec",
+            "pcm_s16le",
+            str(out_wav),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=45.0,
+    )
+    if res.returncode != 0 or not out_wav.exists() or out_wav.stat().st_size <= 44:
+        err = (res.stderr or "").strip()
+        raise RuntimeError(f"剥离画面提取纯音轨失败：{err or '输出 WAV 为空（可能原视频无音轨）'}")
+    return out_wav
+
+
+def _normalize_asr_compare_text(text: str) -> str:
+    """标准化中英文台词与 ASR 转录文本：去除标点与空白并统一小写，保留中文/日韩文/字母数字"""
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", "", (text or "").lower())
+
+
+def compute_script_match_ratio(
+    expected_text: str,
+    transcript_text: str,
+    *,
+    pass_threshold: float = 0.90,
+) -> dict[str, Any]:
+    """计算盲听 ASR 转录文本与剧本台词的字符匹配率，低于阈值（默认 0.90）即判 P0 告警"""
+    exp_norm = _normalize_asr_compare_text(expected_text)
+    got_norm = _normalize_asr_compare_text(transcript_text)
+    if not exp_norm:
+        ratio = 1.0 if not got_norm else 0.0
+    elif not got_norm:
+        ratio = 0.0
+    else:
+        ratio = SequenceMatcher(None, exp_norm, got_norm).ratio()
+    ratio_rounded = round(float(ratio), 4)
+    passed = ratio_rounded >= pass_threshold
+    return {
+        "match_ratio": ratio_rounded,
+        "match_pct": round(ratio_rounded * 100.0, 1),
+        "pass_threshold": pass_threshold,
+        "passed": passed,
+        "p0_blocked": not passed,
+        "expected_char_count": len(exp_norm),
+        "transcript_char_count": len(got_norm),
     }

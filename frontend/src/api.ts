@@ -43,11 +43,12 @@ export function apiUrl(path: string): string {
   return `${API_BASE}${normalized}`;
 }
 
-/** 构造受控媒体文件预览/下载 URL（兼容根路径与 /studio 子路径） */
-export function mediaUrl(filePath?: string, download = false): string {
+/** 构造受控媒体文件预览/下载 URL（兼容根路径与 /studio 子路径；支持可选图片缩略图宽度 w 走内存 LRU 缓存） */
+export function mediaUrl(filePath?: string, download = false, thumbWidth?: number): string {
   if (!filePath) return '';
   const base = apiUrl('/api/media');
-  return `${base}?path=${encodeURIComponent(filePath)}${download ? '&download=1' : ''}`;
+  const wParam = !download && thumbWidth && thumbWidth > 0 ? `&w=${Math.round(thumbWidth)}` : '';
+  return `${base}?path=${encodeURIComponent(filePath)}${download ? '&download=1' : ''}${wParam}`;
 }
 
 export const UNAUTHORIZED_EVENT = 'agvs-unauthorized';

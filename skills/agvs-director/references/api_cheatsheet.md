@@ -12,7 +12,8 @@
 
 | 能力 | 方法与路径 | 请求 / 说明 |
 | :--- | :--- | :--- |
-| 服务探活与环境体检 | `GET /api/health` | 返回 `status`, `app`, `brand_name`, `app_mode`, **`version` (`"1.0.1"`)**, **`ffmpeg_ok`**, **`ffprobe_ok`**, **`google_genai_sdk_ok`**, **`gemini_cli_ok`**, **`colab_cli_ok`**, **`disk_free_gb`**, **`path_warning`**（`cloud_collab` 模式不暴露任何 Google/Colab 字段） |
+| 服务探活与环境体检 | `GET /api/health` | 返回 `status`, `app`, `brand_name`, `app_mode`, **`version` (`"1.0.2"`)**, **`ffmpeg_ok`**, **`ffprobe_ok`**, **`google_genai_sdk_ok`**, **`gemini_cli_ok`**, **`colab_cli_ok`**, **`disk_free_gb`**, **`path_warning`**（`cloud_collab` 模式不暴露任何 Google/Colab 字段） |
+| 媒体读取与缩略图缓存 | `GET /api/media` | `?path=<受控路径>&download=0&w=480`；传入 `w`（`64..1920`）自动走 Pillow 内存 LRU 缩略图缓存，并附带 `ETag` / `304 Not Modified` 与 `Cache-Control` |
 | 获取 Google 订阅档位预设 | `GET /api/subscription-presets` | 返回 `free` / `ai_pro` / `ai_ultra` / `ai_ultra_dev` / `custom` 档位说明与推荐额度 |
 | 一键应用订阅档位预设 | `POST /api/quota/apply-preset` | `{"tier":"ai_ultra_dev"}` → 写入 `SUBSCRIPTION_TIER` 并同步校准三口油箱红线，返回最新 `quota` 与 `config` |
 | 三口油箱余额监控 | `GET /api/quota/summary` | 返回 `gemini`（本月赠金实耗与 `remaining_credit_usd`）、`flow`（月积分）、`deepseek` |
@@ -133,7 +134,7 @@ curl --noproxy '*' -s -X POST http://127.0.0.1:8765/api/episodes/1/qc-frames-she
 | :--- | :--- | :--- |
 | **SDK/CLI 生单镜视频** | `POST /api/shots/{shot_id}/cli-generate-video` | 试卡：`{"resolution":"360p","count":1,"async_mode":false}`；定稿：`{"resolution":"1080p","count":1,"duration_sec":null,"async_mode":false}`（仅 `flow_mode == "frames_to_video"` 时锁尾帧，普通镜头不误锁；瞬时故障自动退避重试） |
 | 标记某条 Take 为定稿 | `PATCH /api/takes/{take_id}` | `{"is_final":1,"rating":5,"notes":"1080p 验收通过"}` |
-| **手动 Flow 一键发车包** | `POST /api/episodes/{episode_id}/prepare-manual-flow-pack` | Body 可选：`{"clear_existing":true,"include_assets":true,"image_count":4,"image_model":"Nano Banana 2.1 Pro","video_count":2}` → 输出 `pack_dir`（编号首尾帧）与 `checklist_path`（`逐镜Flow提示词清单.md`） |
+| **手动 Flow 一键发车包** | `POST /api/episodes/{episode_id}/prepare-manual-flow-pack` | Body 可选：`{"clear_existing":true,"include_assets":true,"image_count":4,"image_model":"Nano Banana 2.1 Pro","video_count":2,"open_folder":false}` → 输出 `pack_dir`、`checklist_path`（首行含 `[Model \| Mode \| Aspect Ratio \| Duration \| Resolution]` 速查头）与 `duration_warnings`（单首帧 >15s / Frames to Video >10s / Veo 3.1 Lite >8s 预警）；`open_folder=true` 时自动在系统文件管理器弹出目录 |
 | 收件箱扫描与认领 | `GET /api/inbox` · `POST /api/inbox/scan` · `POST /api/inbox/claim` | `claim`: `{"inbox_item_id":"...","target_type":"shot_video","target_id":12}`（`target_type`: `shot_video`\|`shot_start_frame`\|`shot_end_frame`\|`episode_bgm`\|`asset_clean`\|`asset_raw`） |
 | **3 帧画面 + 音轨自动化体检** | `POST /api/episodes/{episode_id}/qc-inspect-videos` | Body 可选：`{"resolution_label":"360p","shot_ids":null,"cols":1}`（`resolution_label` 可选 `"360p"`/`"720p"`/`"1080p"`/`null`）→ 自动回写 `episodes.qc_overview_path`，返回 `overview_sheet_path`、`warning_count` 及每镜 `qc_strip_path` + `report` |
 
@@ -153,8 +154,10 @@ curl --noproxy '*' -s -X POST http://127.0.0.1:8765/api/episodes/1/prepare-manua
 
 | 能力 | 方法与路径 | 请求参数 / Payload 示例 |
 | :--- | :--- | :--- |
-| **官方 SDK/CLI 批量生成中文 TTS 旁白** | `POST /api/episodes/{episode_id}/cli-generate-tts` | Body 可选：`{"voice":"Kore","style_prompt":"温暖自然的电影旁白语气，语速适中","shot_ids":null,"async_mode":false}` → 线程池并发（`max_workers=3`）为含 `cn_dialogue`/`subtitle_text` 的镜头生成 24kHz WAV 并绑定 |
+| **官方 SDK/CLI 批量生成多语种 TTS 旁白** | `POST /api/episodes/{episode_id}/cli-generate-tts` | Body 可选：`{"voice":"Kore","language":"auto","style_prompt":"温暖自然的电影旁白语气，语速适中","shot_ids":null,"async_mode":false}` → 支持 `auto`（按台词自动识别中/英/日/韩）或显式 BCP-47（`en-US`/`zh-CN`/`ja-JP`/`ko-KR`），线程池并发（`max_workers=3`）生成 24kHz WAV 并绑定 |
 | **上传真人/克隆干声或清为纯字幕** | `POST /api/shots/{shot_id}/upload-vo` | • 上传干声：`curl --noproxy '*' -X POST ... -F "file=@vo.wav" -F "vo_source=human"`<br>• 切纯字幕无旁白：`POST /api/shots/{shot_id}/upload-vo?clear=true` 或 JSON `{"clear":true}` |
+| **逐句 VO 响度硬校验（静音熔断）** | `POST /api/episodes/{episode_id}/qc-dialogue-rms` | Body 可选：`{"shot_ids":null,"fatal_floor_db":-35.0,"target_min_db":-24.0,"target_max_db":-12.0}` → 逐句检测 VO 平均 dB，`< -35 dB` 或空音轨触发 `blocked: true` 硬熔断 |
+| **剥离画面盲听 ASR 硬门禁** | `POST /api/episodes/{episode_id}/qc-blind-asr` | Body 可选：`{"video_path":"","transcript_text":null,"pass_threshold":0.90}` → 先 `ffmpeg -vn` 剥离画面与硬字幕再纯音轨转录（或直接传入本地 Whisper 转录结果），与剧本比对低于 90% 触发 `p0_blocked: true` |
 
 ---
 
@@ -163,8 +166,8 @@ curl --noproxy '*' -s -X POST http://127.0.0.1:8765/api/episodes/1/prepare-manua
 | 能力 | 方法与路径 | 请求参数 / Payload 示例 |
 | :--- | :--- | :--- |
 | 查看时间线与三轨状态 | `GET /api/episodes/{episode_id}/timeline` | 每镜带 `vo_file_path`、`vo_source`、`qc_strip_path`、`effective_duration`、`missing_shots` |
-| **本机真 1080p 三轨初审 / 本地 HLG** | `POST /api/episodes/{episode_id}/render-local` | Body 可选：`{"hdr_hlg":false,"burn_subtitles":true,"bgm_volume":null,"vo_sync_mode":"pad","async_mode":false}`<br>• `vo_sync_mode`：`pad`（默认，VO 超长时尾帧 `tpad` 丝滑定格延展并顺延时间轴）\| `speed`（上限 1.20x `atempo` 微加速 + 剩余差额 `tpad` 兜底）；<br>• 字幕使用 `-filter_complex_script` 防 Windows 32KB 命令行溢出，压在底部 **24%–26% 黄金安全区** |
-| **Colab 4K/30fps + 10-bit HLG HDR 终版** | `POST /api/episodes/{episode_id}/dispatch-colab` | Body 可选：`{"gpu_tier":"L4","task_mode":"upscale_4k_30fps","hdr_hlg":true,"burn_subtitles":true,"async_mode":false}`<br>`task_mode` 可选：`upscale_4k_30fps`（默认）\| `upscale_4k_60fps` \| `ai_60fps_1080p` \| `probe_gpu`（支持中途取消并自动释放 GPU） |
+| **本机真 1080p 三轨初审 / 本地 HLG** | `POST /api/episodes/{episode_id}/render-local` | Body 可选：`{"hdr_hlg":false,"burn_subtitles":true,"bgm_volume":null,"vo_sync_mode":"pad","normalize_lufs":false,"async_mode":false}`<br>• `sidechaincompress` `release=140ms` 紧致闪避，可选 `normalize_lufs=true` 统一 `-14 LUFS`；<br>• `vo_sync_mode`：`pad`（默认，VO 超长时尾帧 `tpad` 丝滑定格延展并顺延时间轴）\| `speed`（上限 1.20x `atempo` 微加速 + 剩余差额 `tpad` 兜底）；<br>• 字幕使用 `-filter_complex_script` 防 Windows 32KB 命令行溢出，压在底部 **24%–26% 黄金安全区** |
+| **Colab 4K / 4K 超采样 1080p 母带** | `POST /api/episodes/{episode_id}/dispatch-colab` | Body 可选：`{"gpu_tier":"L4","task_mode":"upscale_4k_30fps","upscale_model":"general","hdr_hlg":true,"burn_subtitles":true,"async_mode":false}`<br>• `task_mode`：`upscale_4k_30fps`（默认）\| `upscale_4k_to_1080p_30fps`（4K 超分后云端下采样直出 1080p 省 ~80% 流量）\| `upscale_4k_60fps` \| `ai_60fps_1080p` \| `probe_gpu`<br>• `upscale_model`：`general`（写实 `realesr-general-x4v3`）\| `anime`（2D/3D 动画 `realesr-animevideov3`） |
 | 导出三轨 `.fcpxml` + `.srt`（兜底） | `POST /api/episodes/{episode_id}/export-fcpxml` | 无 Body；原生音在主轨、VO 在 `lane="1"`、BGM 在 `lane="-1"`；`.srt` 时间轴与 VO 真实时长对齐 |
 
 ```bash

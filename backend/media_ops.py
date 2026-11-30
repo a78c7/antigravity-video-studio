@@ -1099,6 +1099,7 @@ def build_master_base_mp4(
     hdr_hlg: bool = False,
     burn_srt_path: Path | None = None,
     vo_sync_mode: str = "pad",
+    normalize_lufs: bool = False,
 ) -> dict[str, Any]:
     """
     跨平台真 1080p 三轨混音母带封装（自动适配 VideoToolbox / NVENC / libx265 / libx264）：
@@ -1282,30 +1283,33 @@ def build_master_base_mp4(
                 f"volume={bgm_vol:.3f},afade=t=out:st={fade_st:.3f}:d={fade_dur:.3f}[bgm_pre]"
             )
             if has_vo:
+                # 140ms 快速回弹，避免句间出现能量塌陷空洞
                 filters.append(
-                    "[bgm_pre][vo_sc]sidechaincompress=threshold=0.02:ratio=6:attack=40:release=350:makeup=1[bgm_final]"
+                    "[bgm_pre][vo_sc]sidechaincompress=threshold=0.02:ratio=6:attack=35:release=140:makeup=1[bgm_final]"
                 )
             else:
                 filters.append("[bgm_pre]anull[bgm_final]")
 
-        # 三轨总线汇合 + 真峰值限幅器 alimiter=0.95
+        # 三轨总线汇合 + 可选 -14 LUFS 响度统一 + 真峰值限幅器 alimiter=0.95
+        post_audio = (
+            "loudnorm=I=-14:TP=-1.0:LRA=11,alimiter=limit=0.95"
+            if normalize_lufs
+            else "alimiter=limit=0.95"
+        )
         if has_vo and has_bgm:
             filters.append(
-                "[sfx_raw][vo_mix][bgm_final]amix=inputs=3:duration=first:dropout_transition=2:normalize=0,"
-                "alimiter=limit=0.95[aout]"
+                f"[sfx_raw][vo_mix][bgm_final]amix=inputs=3:duration=first:dropout_transition=2:normalize=0,{post_audio}[aout]"
             )
         elif has_vo:
             filters.append(
-                "[sfx_raw][vo_mix]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
-                "alimiter=limit=0.95[aout]"
+                f"[sfx_raw][vo_mix]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,{post_audio}[aout]"
             )
         elif has_bgm:
             filters.append(
-                "[sfx_raw][bgm_final]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
-                "alimiter=limit=0.95[aout]"
+                f"[sfx_raw][bgm_final]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,{post_audio}[aout]"
             )
         else:
-            filters.append("[sfx_raw]alimiter=limit=0.95[aout]")
+            filters.append(f"[sfx_raw]{post_audio}[aout]")
 
         # 统一写入 filter_complex 脚本文件，彻底规避 Windows 32KB 命令行长度上限（兼容 FFmpeg 4–7 `-filter_complex_script` 与 FFmpeg 8/9+ `-/filter_complex`）
         filter_graph_text = ";\n".join(filters)

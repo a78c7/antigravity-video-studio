@@ -21,9 +21,9 @@ description: >-
 
 | 油箱 | 适用来源 | 主力用途 | 预算与省钱铁律 |
 | :--- | :--- | :--- | :--- |
-| **油箱 1：Gemini API / Developer Program 赠金** | AI Studio 免费层或 Google Developer Program 月度 API 赠金（AI Pro / Ultra 开发者需在 AI Studio 绑定结算账号以激活月度赠金） | 剧本/分镜文本生成，以及默认内置的 **官方 `google-genai` Python SDK 直连主通道**（填 `GEMINI_API_KEY` 即开箱生图、360p 试卡、1080p 定稿、原创配乐、中文 TTS 旁白；原 `gemini-api` CLI 作为可选/回退通道完整保留，通过 `MEDIA_ENGINE_MODE` 在 `auto` / `sdk` / `cli` 切换） | **严禁无预警超支！** 按内置默认单价估算，单集（~62s）全自动全套约 `$8–$10`（生图 ~$1.3 + 360p 试卡 ~$1.4 + 1080p 定稿 ~$6.5 + 配乐 $0.08 + TTS ~$0.05）；开拍前必查 `GET /api/quota/summary`，剩余赠金不足或为免费层时自动建议切「手动 Flow 模式」。 |
-| **油箱 2：Google Flow 网页积分** | Google AI Pro / Google AI Ultra 月度 Flow 积分 | 「手动 Flow 模式」下在官方 `flow.google.com` 生成视频镜头（Omni Flash / Veo 系列） | 仅下载 **「免费 1080p」**；**严禁花高额积分在 Flow 网页买 4K**（4K 统一交给 Colab GPU）。 |
-| **油箱 3：Google Colab GPU 算力** | Colab 免费/Pro/Pro+ CU 算力 | 终版 **4K/30fps + 10-bit HLG HDR + 黄金安全区字幕** 超分母带 | 优先选 **L4 GPU**（抗排队、省 CU）；单集约 **0.4 CU**、约 **250 MB** 流量；任务结束立刻停机防闲置空烧 CU。未配置 Colab 时自动走本机 1080p 渲染。 |
+| **油箱 1：Gemini API / Developer Program 赠金** | AI Studio 免费层或 Google Developer Program 月度 API 赠金（AI Pro / Ultra 开发者需在 AI Studio 绑定结算账号以激活月度赠金） | 剧本/分镜文本生成，以及默认内置的 **官方 `google-genai` Python SDK 直连主通道**（填 `GEMINI_API_KEY` 即开箱生图、360p 试卡、1080p 定稿、原创配乐、多语种 TTS 旁白；原 `gemini-api` CLI 作为可选/回退通道完整保留，通过 `MEDIA_ENGINE_MODE` 在 `auto` / `sdk` / `cli` 切换） | **严禁无预警超支！** 按内置默认单价估算，单集（~62s）全自动全套约 `$8–$10`（生图 ~$1.3 + 360p 试卡 ~$1.4 + 1080p 定稿 ~$6.5 + 配乐 $0.08 + TTS ~$0.05）；开拍前必查 `GET /api/quota/summary`，若用户同时持有 Flow 月积分或剩余 API 赠金偏紧，优先保护油箱 1 并建议切「手动 Flow 模式」。 |
+| **油箱 2：Google Flow 网页积分** | Google AI Pro / Google AI Ultra 月度 Flow 积分 | 「手动 Flow 模式」下在官方 `flow.google.com` 生成视频镜头（Omni Flash / Veo 系列） | 仅下载 **「免费 1080p」**；**严禁花高额积分在 Flow 网页买 4K**（4K 统一交给 Colab GPU）。同时遵守 **Flow 时长红线**：单首帧 3–15 秒，双帧 `Frames to Video` 上限 10 秒。 |
+| **油箱 3：Google Colab GPU 算力** | Colab 免费/Pro/Pro+ CU 算力 | 终版 **4K/30fps + 10-bit HLG HDR** 或 **4K 超采样 1080p 省流母带**（支持写实 `realesr-general-x4v3` 与动画专用 `realesr-animevideov3`） | 优先选 **L4 GPU**（抗排队、省 CU）；单集约 **0.4 CU**；选 `upscale_4k_to_1080p_30fps` 可在云端 4K AI 超分后下采样直出高锐度 1080p，回传流量省约 80%；任务结束立刻停机防闲置空烧 CU。未配置 Colab 时自动走本机 1080p 渲染。 |
 
 ### 2. 安全与操作硬红线（违者立即中断）
 
@@ -180,8 +180,10 @@ curl --noproxy '*' -s http://127.0.0.1:8765/api/health && echo "" && curl --nopr
    - **普通衔接镜抽 2 张**（`count=2`）：一般过场、空镜、简单衔接镜。
    - 含尾帧镜头必须**先锁定首帧**，再以 `slot="end_frame"` 生尾帧（后端自动将首帧挂为第 1 参考图，保证光影、服装与机位连续）。
    - 若用户为免费层或不使用 SDK/CLI 生图，可直接跳至手动 Flow 打包流程。
-2. **AI 亲眼逐张看图排雷**：
+2. **AI 亲眼逐张看图排雷（含 1:1 手部局部核查）**：
    - 使用 `read_file` 亲眼检查候选图，重点排查：角色穿帮（违反 `negative_guard_en`）、畸形多指、背景文字乱码、构图截头出框、光影跳戏。
+   - **手部动作 1:1 局部核查红线**：凡含人物手部特写、握持道具或比划动作的镜头，**禁止只看缩略图放行**，务必核查局部 1:1 放大细节，确认左右手手性（防右臂长左手/大拇指反转）与五指数量完全正常后再入选。
+   - **多参考图自然语言绑定**：跨资产合图时在英文 Prompt 中用自然语言清晰绑定每张参考图的角色/道具/场景职责，避免机械堆砌生硬标签词导致主体错位。
    - 为每镜选出 **1 张冠军推荐** 并给出简短排雷评语（标注落选原因）。
 3. **生成编号对比总览图**：
    - 调 `POST /api/episodes/{episode_id}/qc-frames-sheet`（自动回写 `episodes.frames_sheet_path`）输出带高对比度编号标签的总览拼图 JPG，并用 `read_file` 复核清晰度后把拼图路径展示给用户。
@@ -225,50 +227,56 @@ curl --noproxy '*' -s http://127.0.0.1:8765/api/health && echo "" && curl --nopr
 
 #### 5B｜分支 B：手动 Google Flow 网页模式（0 封号红线）
 
-1. **一键打编号发车包**：调 `POST /api/episodes/{episode_id}/prepare-manual-flow-pack`，输出编号首尾帧目录（如 `S01_首帧_xxx.jpg`）与 `逐镜Flow提示词清单.md`。
+1. **一键打编号发车包（首行显式参数头 + 时长红线预警）**：调 `POST /api/episodes/{episode_id}/prepare-manual-flow-pack`（可传 `open_folder: true` 自动打开目录），输出编号首尾帧目录（如 `S01_首帧_xxx.jpg`）与 `逐镜Flow提示词清单.md`。每镜代码块**第 1 行自动置顶 `[Model | Mode | Aspect Ratio | Duration | Resolution]` 参数速查头**，并对 `Frames to Video > 10s`、`Veo 3.1 Lite > 8s` 或单首帧 `> 15s` 自动弹出红线预警。
 2. **人工上站生成与自动认领**：把发车包路径交由用户在官方 `flow.google.com` 按「一镜一清 + 免费 1080p 导出」出片并下到监听目录（默认 `~/Downloads`），通过 `POST /api/inbox/scan` + `POST /api/inbox/claim` 自动认领入库并标为 `is_final=1`。
 3. **补做音画体检**：全部镜头归档后，**同样必须调用 `POST /api/episodes/{episode_id}/qc-inspect-videos`** 完成 3 帧画面 + 音轨体检，确认无崩坏/无静音/无幻觉乱说话再进阶段 6。
 
 ---
 
-### 阶段 6｜三轨声音架构与配音选择（强制弹窗选 VO · 侧链闪避 · 时长对齐）
+### 阶段 6｜三轨声音架构与配音选择（强制弹窗选 VO · 侧链闪避 · RMS 防静音熔断）
 
 #### 6.0 【强制配音选择 — 配音前必调 `ask_question`】
 
 在挂载任何旁白或混音前，**必须调用 `ask_question` 让用户选择**：
-- `(Recommended) 官方 SDK / CLI TTS 自动生成中文旁白（gemini-3.8-flash-tts / gemini-2.5-flash-preview-tts）`
+- `(Recommended) 官方 SDK / CLI TTS 自动生成多语种旁白（gemini-3.8-flash-tts / gemini-2.5-flash-preview-tts，支持 auto 自动识别中/英/日/韩）`
 - `上传/绑定真人录制或声音克隆干声（WAV/MP3）`
 - `纯字幕不要人声（仅保留原生环境音 SFX + 原创 BGM）`
 
-#### 6.1 执行三轨混音配置
+#### 6.1 执行三轨混音配置与逐句 VO 响度硬校验
 
 - **轨 1｜原生环境音 SFX**：自动保留每镜 1080p 原生环境音（`audio_strategy="mute_for_local_vo"` 或无音轨镜头补静音）。
 - **轨 2｜旁白人声 VO**：
-  - 选 **TTS**：调 `POST /api/episodes/{episode_id}/cli-generate-tts`（后端已支持受控线程池并发加速与 `async_mode: true`，可传 `voice`、`style_prompt` 导演语气指引、`shot_ids`），为含 `cn_dialogue`/`subtitle_text` 的镜头生成 24kHz WAV 并绑定。
+  - 选 **TTS**：调 `POST /api/episodes/{episode_id}/cli-generate-tts`（后端已支持受控线程池并发加速与 `async_mode: true`，可传 `voice`、`language`（默认 `auto`，支持 `en-US`/`zh-CN`/`ja-JP`/`ko-KR`）、`style_prompt` 导演语气指引、`shot_ids`），为含 `cn_dialogue`/`subtitle_text` 的镜头生成 24kHz WAV 并绑定。
   - 选 **真人/克隆干声**：调 `POST /api/shots/{shot_id}/upload-vo` 上传 WAV/MP3。
   - 选 **纯字幕**：确保无残留 VO（可传 `clear=true` 清除已绑定 VO）。
-- **轨 3｜原创配乐 BGM**：确保 `episodes.bgm_file_path` 已绑定；混音时按全片时长循环对齐，**VO 开口时通过 `sidechaincompress` 侧链自动压低 BGM（闪避）**，片尾 2 秒自然淡出，总输出加 `alimiter` 防止削顶爆音。
+- **逐句 VO RMS 防静音硬熔断**：挂载完任意 VO 后，**必调 `POST /api/episodes/{episode_id}/qc-dialogue-rms`** 扫描全部旁白干声——任意句 `< -35 dB` 或空音轨立即触发 `blocked: true` 熔断告警，彻底杜绝「有字幕没声音」的低级翻车。
+- **轨 3｜原创配乐 BGM**：确保 `episodes.bgm_file_path` 已绑定；混音时按全片时长循环对齐，**VO 开口时通过优化后的紧致侧链压缩（`sidechaincompress` `release=140ms`）快速压低并干脆回弹 BGM**，片尾 2 秒自然淡出，可选开启 `normalize_lufs: true` 统一至 **`-14 LUFS`** 平台标准响度，总输出加 `alimiter` 防止削顶爆音。
 - **VO 超长音画自动对齐（`vo_sync_mode`）**：
   - `pad`（默认推荐）：当某镜 VO 音频时长超过镜头基础时长（`vo_dur > base_dur - 0.15`），自动以 FFmpeg `tpad=stop_mode=clone` 丝滑定格该镜尾帧并顺延后续时间轴，同时将每条 VO 严格限幅在本镜有效时间窗内，彻底杜绝尾音截断与跨镜叠音；
   - `speed`：优先用 `atempo`（上限 `1.20x`，避免花栗鼠失真）微加速贴合镜头，若仍超出再对剩余差额做尾帧定格兜底。
 
 ---
 
-### 阶段 7｜本机 1080p 初审 + Colab 4K/30fps HLG HDR 终版母带
+### 阶段 7｜本机 1080p 初审 + Colab 4K/30fps HLG HDR（含动画专用超分与 4K 超采样 1080p）
 
 1. **Step 7A｜本机 1080p 三轨初审片（审节奏、声画与字幕）**：
-   - 调 `POST /api/episodes/{episode_id}/render-local`（推荐 `{"hdr_hlg": false, "burn_subtitles": true, "vo_sync_mode": "pad", "async_mode": true}`），后端自动匹配本机最佳硬件编码器（macOS VideoToolbox / NVIDIA NVENC / 通用软件编码），直出真 `1080×1920` + 三轨闪避混音 + **底部 24%–26% 黄金安全区字幕**（时间轴贴合 VO 真实时长，滤镜走 `-filter_complex_script` 防止 Windows 32KB 命令行溢出）。
+   - 调 `POST /api/episodes/{episode_id}/render-local`（推荐 `{"hdr_hlg": false, "burn_subtitles": true, "vo_sync_mode": "pad", "normalize_lufs": false, "async_mode": true}`），后端自动匹配本机最佳硬件编码器（macOS VideoToolbox / NVIDIA NVENC / 通用软件编码），直出真 `1080×1920` + 三轨闪避混音 + **底部 24%–26% 黄金安全区字幕**（时间轴贴合 VO 真实时长，滤镜走 `-filter_complex_script` 防止 Windows 32KB 命令行溢出）。
    - 请用户试看节奏、听三轨音量平衡、核对字幕错别字；若有微调（`trim_start`/`trim_end`/`subtitle_text`/`bgm_volume`/`vo_sync_mode`），修完再出终版。
-2. **Step 7B｜Google Colab 4K/30fps + 10-bit HLG HDR 终版母带（已配 Colab 时默认主出口）**：
+2. **Step 7B｜Google Colab 云端母带（已配 Colab 时默认主出口）**：
    - 初审确认后，若已配置 Colab，调 `POST /api/episodes/{episode_id}/dispatch-colab`（支持 `async_mode: true` 后台运行与取消自动释放 GPU）：
-     - `task_mode`: `"upscale_4k_30fps"`（Real-ESRGAN 4K 超分、保留 30fps 胶片感，省 CU 提速 2 倍）
+     - `task_mode`：
+       - `"upscale_4k_30fps"`（默认：Real-ESRGAN 4K 超分、保留 30fps 胶片感，省 CU 提速 2 倍）；
+       - `"upscale_4k_to_1080p_30fps"`（省流高锐度模式：云端跑完 4K AI 超分后直接抗锯齿下采样回 1080p 交付，回传体积省 ~80%，适合短视频直发）；
+       - `"upscale_4k_60fps"` / `"ai_60fps_1080p"`（RIFE v4.26 补帧可选）。
+     - `upscale_model`：`"general"`（写实通用 `realesr-general-x4v3`）或 **`"anime"`（2D/3D 动画专用 `realesr-animevideov3`，线条更干净无油画涂抹感）**。
      - `gpu_tier`: `"L4"`（抗排队省 CU，繁忙自动降级）
      - `hdr_hlg`: `true`（温和提亮高光 + 10-bit HEVC `BT.2020` / `arib-std-b67` HLG HDR 封装，兼容主流手机端与老设备）
      - `burn_subtitles`: `true`（字幕锁定底部 24%–26% 黄金安全区，避开短视频底栏标题遮挡）
    - 未配置 Colab 时，直接以 Step 7A 的本机 1080p（可选 HLG HDR）作为成片主出口；若用户需进剪辑软件二次精剪，可调 `POST /api/episodes/{episode_id}/export-fcpxml` 导出三轨分离 `.fcpxml` + `.srt`。
-3. **终版交付前必做双验（绝不盲交）**：
-   - 用 `ffprobe` 校验分辨率（4K 竖屏 `2160x3840` 或 1080p `1080x1920`）、色彩标签（开启 HLG 时为 `bt2020` + `arib-std-b67` + `10-bit`）及音画流时长差；
-   - 用 `ffmpeg` 抽取 1–2 帧带字幕高光静帧，调用 `read_file` **亲眼确认字幕位于底部安全区、字号清晰、无乱码无遮挡**。
+3. **终版交付前必做三验（绝不盲交）**：
+   - **① 流参数校验**：用 `ffprobe` 校验分辨率（4K 竖屏 `2160x3840` 或 1080p `1080x1920`）、色彩标签（开启 HLG 时为 `bt2020` + `arib-std-b67` + `10-bit`）及音画流时长差；
+   - **② 剥离画面盲听 ASR 硬门禁**：调 `POST /api/episodes/{episode_id}/qc-blind-asr`（后端自动以 `ffmpeg -vn` 剥离画面与硬字幕后纯音轨转录比对，防多模态看字幕脑补声音），确认剧本匹配率 **≥ 90%**（`p0_blocked: false`）且 `rms_report.blocked == false`；
+   - **③ 画面安全区亲眼复核**：用 `ffmpeg` 抽取 1–2 帧带字幕高光静帧，调用 `read_file` **亲眼确认字幕位于底部安全区、字号清晰、无乱码无遮挡**（若需整片送多模态大模型做节奏总评，先压一条轻量 `540p` 审片代理文件省流量、提速度）。
    - （若开启了自托管协同，可按需调 `push-episode` 同步网页秒播版与终版，`notify_stage="master_ready"`, `include_final_master=true`。）
 
 ---

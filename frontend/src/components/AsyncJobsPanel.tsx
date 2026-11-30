@@ -40,6 +40,7 @@ const JOB_TYPE_LABELS: Record<string, string> = {
   local_preview: '本机 1080p 三轨渲染',
   render_local: '本机 1080p 三轨渲染',
   colab_ai_4k30: 'Colab 4K/30fps 母带',
+  colab_ai_4k_to_1080p: 'Colab 4K 超采样 1080p',
   colab_ai_4k60: 'Colab 4K/60fps 母带',
   colab_ai_1080p60: 'Colab 1080p/60fps 补帧',
   colab_gpu_probe: 'Colab GPU 冒烟探测',

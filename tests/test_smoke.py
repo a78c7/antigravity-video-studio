@@ -1,10 +1,10 @@
 """
-反重力视频工坊（Antigravity Video Studio）v1.0.1 自动化冒烟与核心回归测试套件。
+反重力视频工坊（Antigravity Video Studio）v1.0.2 自动化冒烟与核心回归测试套件。
 
 设计原则：
 - 零副作用：所有测试严格使用 pytest `tmp_path` 作为隔离的 `STUDIO_DATA_DIR`、`.env`、`.secrets.env` 与下载目录，
   绝不读写仓库真实 `data/`、项目根 `.env`/`.secrets.env`、系统钥匙串或用户真实下载目录；
-- 覆盖 v1.0.1 全部核心契约与历史回归缺陷，可在 CI（Linux / macOS）与本地快速稳定执行。
+- 覆盖 v1.0.2 全部核心契约与历史回归缺陷，可在 CI（Linux / Windows / macOS）与本地快速稳定执行。
 """
 
 from __future__ import annotations
@@ -35,14 +35,20 @@ def _write_test_png(path: Path, size: tuple[int, int] = (64, 114), color: tuple[
     return path
 
 
-def _write_test_wav(path: Path, duration_sec: float, *, sample_rate: int = 24000, freq_hz: float = 440.0) -> Path:
+def _write_test_wav(
+    path: Path,
+    duration_sec: float,
+    *,
+    sample_rate: int = 24000,
+    freq_hz: float = 440.0,
+    amplitude: int = 8000,
+) -> Path:
     """使用标准库 wave 生成指定精确时长的 16-bit 单声道 WAV 测试音频（零外部依赖）"""
     path.parent.mkdir(parents=True, exist_ok=True)
     n_frames = max(1, int(round(duration_sec * sample_rate)))
-    amplitude = 8000
     frames = bytearray()
     for i in range(n_frames):
-        val = int(amplitude * math.sin(2.0 * math.pi * freq_hz * (i / sample_rate)))
+        val = int(amplitude * math.sin(2.0 * math.pi * freq_hz * (i / sample_rate))) if amplitude > 0 else 0
         frames.extend(struct.pack("<h", val))
     with wave.open(str(path), "wb") as wf:
         wf.setnchannels(1)
@@ -196,16 +202,16 @@ def studio_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def test_health_version_and_env_checks(studio_env) -> None:
-    """校验 /api/health 返回 1.0.1 版本号与完整环境红绿灯体检字段"""
+    """校验 /api/health 返回 1.0.2 版本号与完整环境红绿灯体检字段"""
     resp = studio_env.client.get("/api/health")
     assert resp.status_code == 200
     data = resp.json()
 
     assert data["status"] == "ok"
     assert data["app"] == "antigravity-video-studio"
-    assert data["version"] == "1.0.1"
+    assert data["version"] == "1.0.2"
     assert data["app_mode"] == "local_producer"
-    assert studio_env.main.app.version == "1.0.1"
+    assert studio_env.main.app.version == "1.0.2"
 
     for bool_key in ("ffmpeg_ok", "ffprobe_ok", "google_genai_sdk_ok", "gemini_cli_ok", "colab_cli_ok"):
         assert bool_key in data, f"/api/health 缺少字段: {bool_key}"
@@ -759,6 +765,8 @@ def test_cloud_collab_mode_404_and_401_isolation(studio_env, monkeypatch: pytest
         ("POST", "/api/episodes/1/dispatch-colab"),
         ("POST", "/api/episodes/1/qc-frames-sheet"),
         ("POST", "/api/episodes/1/qc-inspect-videos"),
+        ("POST", "/api/episodes/1/qc-dialogue-rms"),
+        ("POST", "/api/episodes/1/qc-blind-asr"),
     ]
     for method, path in blocked_calls:
         r = client.request(method, path)
@@ -843,3 +851,220 @@ def test_tts_multilingual_auto_detect_and_endpoint_passthrough(
     assert len(captured) == 1
     assert captured[0]["language"] == "en-US"
     assert data["shots"][0]["language"] == "en-US"
+
+
+def test_manual_flow_pack_param_header_and_duration_warnings(studio_env) -> None:
+    """验证手动 Flow 发车包首行显式参数头、时长红线预警与 open_folder=False 安全返回"""
+    client = studio_env.client
+    projs = client.get("/api/projects").json()["projects"]
+    ep_id = client.get(f"/api/projects/{projs[0]['id']}/episodes").json()["episodes"][0]["id"]
+    shots = client.get(f"/api/episodes/{ep_id}/shots").json()["shots"]
+    f2v_shot = next(s for s in shots if s["flow_mode"] == "frames_to_video")
+
+    # 故意设置双帧模式超 10s 触发红线预警
+    patch_r = client.patch(f"/api/shots/{f2v_shot['id']}", json={"duration_sec": 12})
+    assert patch_r.status_code == 200
+
+    resp = client.post(
+        f"/api/episodes/{ep_id}/prepare-manual-flow-pack",
+        json={"clear_existing": True, "include_assets": False, "open_folder": False},
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["folder_opened"] is False
+    checklist_path = Path(data["checklist_path"])
+    assert checklist_path.exists()
+    content = checklist_path.read_text(encoding="utf-8")
+    assert "[Model:" in content
+    assert "Resolution: 1080p]" in content
+    assert len(data["duration_warnings"]) >= 1
+    assert any("10" in w["warning"] for w in data["duration_warnings"])
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="需要本机 ffmpeg 执行音频能量与盲听抽音验证")
+def test_qc_dialogue_rms_circuit_breaker_and_blind_asr(studio_env) -> None:
+    """验证逐句 VO 响度防静音熔断（< -35 dB fatal）与剥离画面盲听 ASR 门禁"""
+    client = studio_env.client
+    projs = client.get("/api/projects").json()["projects"]
+    ep_id = client.get(f"/api/projects/{projs[0]['id']}/episodes").json()["episodes"][0]["id"]
+    shots = client.get(f"/api/episodes/{ep_id}/shots").json()["shots"]
+    assert len(shots) >= 2
+
+    vo_ok = _write_test_wav(studio_env.media_dir / "vo_ok.wav", duration_sec=1.2, amplitude=8000)
+    vo_silent = _write_test_wav(studio_env.media_dir / "vo_silent.wav", duration_sec=1.2, amplitude=0)
+
+    with studio_env.db.db_ctx() as conn:
+        conn.execute("UPDATE shots SET vo_file_path = ?, vo_source = 'tts' WHERE id = ?", (str(vo_ok), shots[0]["id"]))
+        conn.execute("UPDATE shots SET vo_file_path = ?, vo_source = 'tts' WHERE id = ?", (str(vo_silent), shots[1]["id"]))
+
+    rms_resp = client.post(f"/api/episodes/{ep_id}/qc-dialogue-rms", json={})
+    assert rms_resp.status_code == 200, rms_resp.text
+    rms_data = rms_resp.json()
+    assert rms_data["checked_count"] == 2
+    assert rms_data["blocked"] is True
+    assert rms_data["fatal_count"] == 1
+    by_id = {item["shot_id"]: item for item in rms_data["shots"]}
+    assert by_id[shots[0]["id"]]["status"] == "ok"
+    assert by_id[shots[1]["id"]]["status"] == "fatal"
+
+    # 生成轻量合成 MP4 并验证剥离画面盲听 ASR 抽音 + 剧本匹配率通过/熔断两分支
+    demo_mp4 = _write_test_mp4(studio_env.exports_dir / "blind_test_master.mp4", duration_sec=1.5)
+    expected_lines = [
+        (s.get("cn_dialogue") or "").strip() or (s.get("subtitle_text") or "").strip()
+        for s in shots
+    ]
+    full_script = "\n".join([x for x in expected_lines if x])
+
+    pass_resp = client.post(
+        f"/api/episodes/{ep_id}/qc-blind-asr",
+        json={"video_path": str(demo_mp4), "transcript_text": full_script, "pass_threshold": 0.90},
+    )
+    assert pass_resp.status_code == 200, pass_resp.text
+    pass_data = pass_resp.json()
+    assert pass_data["passed"] is True
+    assert pass_data["p0_blocked"] is False
+    assert pass_data["match_ratio"] >= 0.99
+    assert Path(pass_data["blind_audio_path"]).exists()
+
+    fail_resp = client.post(
+        f"/api/episodes/{ep_id}/qc-blind-asr",
+        json={"video_path": str(demo_mp4), "transcript_text": "完全无关的乱码内容", "pass_threshold": 0.90},
+    )
+    assert fail_resp.status_code == 200, fail_resp.text
+    fail_data = fail_resp.json()
+    assert fail_data["passed"] is False
+    assert fail_data["p0_blocked"] is True
+
+
+def test_media_thumbnail_lru_cache_and_etag_304(studio_env) -> None:
+    """验证 /api/media?w=256 的 Pillow 缩略图内存 LRU 缓存、ETag 与 304 Not Modified"""
+    from io import BytesIO
+
+    client = studio_env.client
+    big_png = _write_test_png(studio_env.media_dir / "gallery_big.png", size=(1080, 1920), color=(48, 128, 220))
+
+    r1 = client.get("/api/media", params={"path": str(big_png), "w": 256})
+    assert r1.status_code == 200, r1.text
+    assert r1.headers.get("content-type", "").startswith("image/jpeg")
+    etag = r1.headers.get("etag")
+    assert etag
+    assert "max-age=" in (r1.headers.get("cache-control") or "")
+
+    with Image.open(BytesIO(r1.content)) as thumb:
+        assert thumb.width == 256
+        assert thumb.height < 1920
+
+    r2 = client.get("/api/media", params={"path": str(big_png), "w": 256}, headers={"If-None-Match": etag})
+    assert r2.status_code == 304
+
+
+def test_colab_anime_upscaler_4k_to_1080p_and_render_lufs_passthrough(
+    studio_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 Colab 动画超分模型（realesr-animevideov3）、4K 超采样 1080p 模式与本机 -14 LUFS 响度开关透传"""
+    import backend.colab_ai_master as colab_master
+    import backend.routers.delivery as delivery_mod
+
+    assert "anime" in colab_master.ESRGAN_MODELS
+    assert colab_master.ESRGAN_MODELS["anime"][0] == "realesr-animevideov3.pth"
+    assert "upscale_4k_to_1080p_30fps" in colab_master.VALID_MODES
+
+    client = studio_env.client
+    projs = client.get("/api/projects").json()["projects"]
+    ep_id = client.get(f"/api/projects/{projs[0]['id']}/episodes").json()["episodes"][0]["id"]
+    shots = client.get(f"/api/episodes/{ep_id}/shots").json()["shots"]
+
+    # 给第 1 镜写入一条伪定稿视频文件以满足 timeline 非空校验
+    fake_vid = studio_env.media_dir / "fake_final.mp4"
+    fake_vid.write_bytes(b"fake-mp4")
+    with studio_env.db.db_ctx() as conn:
+        conn.execute(
+            """
+            INSERT INTO takes (shot_id, media_type, file_path, original_filename, width, height, duration_sec, resolution_label, is_final, created_at)
+            VALUES (?, 'video', ?, 'fake_final.mp4', 1080, 1920, 6.0, '1080p', 1, '2026-11-30 00:00:00')
+            """,
+            (shots[0]["id"], str(fake_vid)),
+        )
+
+    colab_calls: list[dict[str, Any]] = []
+
+    def _fake_dispatch_colab(
+        proj: dict[str, Any],
+        ep: dict[str, Any],
+        items: list[dict[str, Any]],
+        srt_path: Path,
+        *,
+        gpu_tier: str = "L4",
+        task_mode: str = "upscale_4k_30fps",
+        upscale_model: str = "general",
+        burn_subtitles: bool = True,
+        hdr_hlg: bool = True,
+        vo_sync_mode: str = "pad",
+    ) -> dict[str, Any]:
+        colab_calls.append({"gpu_tier": gpu_tier, "task_mode": task_mode, "upscale_model": upscale_model})
+        return {
+            "gpu_tier": gpu_tier,
+            "mode": task_mode,
+            "upscale_model": upscale_model,
+            "output_path": str((studio_env.exports_dir / "out_1080p.mp4").resolve()),
+            "log": "mock colab ok",
+        }
+
+    monkeypatch.setattr(delivery_mod, "dispatch_episode_to_colab", _fake_dispatch_colab)
+
+    bad_r = client.post(
+        f"/api/episodes/{ep_id}/dispatch-colab",
+        json={"task_mode": "upscale_4k_to_1080p_30fps", "upscale_model": "invalid_model"},
+    )
+    assert bad_r.status_code == 400
+
+    ok_r = client.post(
+        f"/api/episodes/{ep_id}/dispatch-colab",
+        json={"gpu_tier": "L4", "task_mode": "upscale_4k_to_1080p_30fps", "upscale_model": "anime", "async_mode": False},
+    )
+    assert ok_r.status_code == 200, ok_r.text
+    assert len(colab_calls) == 1
+    assert colab_calls[0]["task_mode"] == "upscale_4k_to_1080p_30fps"
+    assert colab_calls[0]["upscale_model"] == "anime"
+
+    render_calls: list[dict[str, Any]] = []
+
+    def _fake_build_master(
+        items: list[dict[str, Any]],
+        out_mp4: Path,
+        *,
+        bgm_file_path: str = "",
+        bgm_volume: float = 0.25,
+        hdr_hlg: bool = False,
+        burn_srt_path: Path | None = None,
+        vo_sync_mode: str = "pad",
+        normalize_lufs: bool = False,
+    ) -> dict[str, Any]:
+        render_calls.append({"normalize_lufs": normalize_lufs, "hdr_hlg": hdr_hlg})
+        return {
+            "output_path": str(out_mp4.resolve()),
+            "mode": "master_1080p",
+            "encoder": "mock",
+            "width": 1080,
+            "height": 1920,
+            "fps": 30,
+            "hdr_hlg": hdr_hlg,
+            "burned_subtitles": bool(burn_srt_path),
+            "normalize_lufs": normalize_lufs,
+            "vo_sync_mode": vo_sync_mode,
+            "has_bgm": False,
+            "vo_count": 0,
+            "kept_sfx_shots": 1,
+            "total_duration_sec": 6.0,
+            "log": "mock local render ok",
+        }
+
+    monkeypatch.setattr(delivery_mod, "build_master_base_mp4", _fake_build_master)
+    r_local = client.post(
+        f"/api/episodes/{ep_id}/render-local",
+        json={"hdr_hlg": False, "burn_subtitles": False, "normalize_lufs": True, "async_mode": False},
+    )
+    assert r_local.status_code == 200, r_local.text
+    assert len(render_calls) == 1
+    assert render_calls[0]["normalize_lufs"] is True
+    assert r_local.json()["normalize_lufs"] is True
